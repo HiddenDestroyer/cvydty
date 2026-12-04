@@ -1,0 +1,3302 @@
+#!/usr/bin/env python3
+
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ANSI
+# ─────────────────────────────────────────────────────────────────────────────
+
+RESET   = "\033[0m"
+BOLD    = "\033[1m"
+DIM     = "\033[2m"
+
+RED     = "\033[31m"
+GREEN   = "\033[32m"
+YELLOW  = "\033[33m"
+BLUE    = "\033[34m"
+MAGENTA = "\033[35m"
+CYAN    = "\033[36m"
+WHITE   = "\033[37m"
+
+BG_GREEN  = "\033[42m"
+BG_YELLOW = "\033[43m"
+BG_RED    = "\033[41m"
+
+CLEAR_HOME = "\033[2J\033[H"
+HIDE_CURSOR = "\033[?25l"
+SHOW_CURSOR = "\033[?25h"
+
+USE_COLOR = True
+
+VERSION = "0.2.3"
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_BLOCK_TX_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
+def safe_text(value):
+    """Strip terminal control characters from untrusted text."""
+    text = str(value)
+    return "".join(
+        ch for ch in text
+        if ch == "\t" or 32 <= ord(ch) < 127 or ord(ch) >= 160
+    )
+
+
+def sanitize_json(value):
+    """Recursively sanitize string values returned by an HTTP API."""
+    if isinstance(value, str):
+        return safe_text(value)
+    if isinstance(value, list):
+        return [sanitize_json(v) for v in value]
+    if isinstance(value, dict):
+        return {k: sanitize_json(v) for k, v in value.items()}
+    return value
+
+
+def normalize_base_url(base):
+    base = safe_text(base).strip()
+    parsed = urllib.parse.urlsplit(base)
+
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("API URL must use http:// or https://")
+
+    if not parsed.hostname:
+        raise ValueError("API URL must include a hostname")
+
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("API URL must not contain embedded credentials")
+
+    if parsed.query or parsed.fragment:
+        raise ValueError("API base URL must not contain a query string or fragment")
+
+    return base.rstrip("/")
+
+
+def col(text, *codes):
+    text = str(text)
+    if not USE_COLOR:
+        return text
+    return "".join(codes) + text + RESET
+
+
+def badge(text, state="neutral"):
+    if state == "good":
+        return col(f" {text} ", BOLD, BG_GREEN, "\033[30m")
+    if state == "warn":
+        return col(f" {text} ", BOLD, BG_YELLOW, "\033[30m")
+    if state == "bad":
+        return col(f" {text} ", BOLD, BG_RED, WHITE)
+    return col(f" {text} ", BOLD, BLUE)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Data helpers
+# ─────────────────────────────────────────────────────────────────────────────
+
+NANO = Decimal("1000000000")
+
+
+def dec(v, default="0"):
+    try:
+        if v is None:
+            return Decimal(default)
+        return Decimal(str(v))
+    except (InvalidOperation, ValueError, TypeError):
+        return Decimal(default)
+
+
+def integer(v, default=0):
+    try:
+        return int(v)
+    except (ValueError, TypeError):
+        return default
+
+
+def erg(totals, key):
+    return dec(totals.get(key, "0")) / NANO
+
+
+def num(totals, key):
+    return integer(totals.get(key, "0"))
+
+
+def fmt_erg(v, places=3):
+    v = dec(v)
+    if abs(v) >= Decimal("1000"):
+        return f"{v:,.1f}"
+    return f"{v:,.{places}f}"
+
+
+def fmt_rate(v):
+    v = dec(v)
+    return f"{v:,.2f}"
+
+
+def fmt_pct(v):
+    return f"{float(v):+.1f}%"
+
+
+def api_get(base, path, params=None, timeout=4, max_response_bytes=MAX_RESPONSE_BYTES):
+    base = normalize_base_url(base)
+    url = base + path
+
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/json",
+            "User-Agent": f"LithosDashboard/{VERSION}",
+        }
+    )
+
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        content_length = response.headers.get("Content-Length")
+        if content_length:
+            try:
+                declared = int(content_length)
+            except ValueError:
+                declared = 0
+            if declared > max_response_bytes:
+                raise ValueError(
+                    f"API response exceeds {max_response_bytes} bytes "f"({urllib.parse.urlsplit(url).path})"
+                )
+
+        raw = response.read(max_response_bytes + 1)
+
+    if len(raw) > max_response_bytes:
+        raise ValueError(
+            f"API response exceeds {max_response_bytes} bytes "f"({urllib.parse.urlsplit(url).path})"
+        )
+
+    return sanitize_json(json.loads(raw.decode("utf-8")))
+
+
+def fetch_payment_ledger(base, timeout=10, page_limit=500):
+    """Fetch a complete Lithos payment ledger using its documented offset API.
+
+    The node caps a single page at 500 rows. Pages are requested oldest-first,
+    so newly confirmed payouts normally append rather than displace older rows.
+    Freeze the initial total: any later additions will appear on the next read.
+    Claims and bounties are full snapshots included on *every* response; take
+    those only from the initial page instead of concatenating duplicates.
+
+    On a too-large JSON reply, halve the current page size without disabling
+    the generic 2MiB response guard. Reject missing or overlapping pages.
+    """
+    if not isinstance(page_limit, int) or isinstance(page_limit, bool) or not 1 <= page_limit <= 500:
+        raise ValueError("payment page_limit must be an integer between 1 and 500")
+
+    offset = 0
+    target_total = None
+    first = None
+    payments = []
+    seen_outputs = set()
+    while target_total is None or offset < target_total:
+        count = page_limit if target_total is None else min(page_limit, target_total - offset)
+        while True:
+            try:
+                doc = api_get(
+                    base, "/stats/mining/payments",
+                    params={"offset": offset, "limit": count, "sort": "paid", "order": "asc"},
+                    timeout=timeout,
+                )
+                break
+            except ValueError as exc:
+                if "API response exceeds" not in str(exc) or count == 1:
+                    raise
+                count = max(1, count // 2)
+
+        if not isinstance(doc, dict):
+            raise ValueError("Lithos payment page is not an object")
+        if doc.get("status") != "ready":
+            if offset:
+                raise ValueError("Lithos payment ledger became unavailable during pagination")
+            return doc
+        rows = doc.get("payments")
+        total = doc.get("total")
+        page_offset = doc.get("offset")
+        if not isinstance(rows, list):
+            raise ValueError("Lithos payment page has no payments list")
+        if not isinstance(total, int) or isinstance(total, bool) or total < 0:
+            raise ValueError("Lithos payment page has an invalid total")
+        if page_offset != offset or not isinstance(page_offset, int) or isinstance(page_offset, bool):
+            raise ValueError("Lithos payment page returned an unexpected offset")
+        if first is None:
+            first = doc
+            target_total = total
+        elif total < target_total:
+            raise ValueError("Lithos payment total shrank during pagination; retry this snapshot")
+        needed = min(count, target_total - offset)
+        if len(rows) != needed:
+            raise ValueError(
+                f"Incomplete Lithos payment page at offset {offset}: expected {needed}, received {len(rows)}"
+            )
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("outputId"), str) or not row["outputId"]:
+                raise ValueError("Lithos payment row has no valid outputId")
+            output_id = row["outputId"]
+            if output_id in seen_outputs:
+                raise ValueError(f"Duplicate Lithos payment outputId at offset {offset}: {output_id}")
+            seen_outputs.add(output_id)
+        payments.extend(rows)
+        offset += len(rows)
+        page_limit = min(page_limit, count)  # Remember the last successful safe page size.
+
+    # Return the API's original shape. Only 'payments' is aggregated; each page
+    # includes the entire claim/bounty snapshot and must not be combined there.
+    return dict(first, payments=payments, offset=0, total=target_total)
+
+
+def ms_date(ms):
+    if not ms:
+        return "-"
+    return datetime.fromtimestamp(
+        int(ms) / 1000,
+        tz=timezone.utc
+    ).strftime("%Y-%m-%d")
+
+
+def ms_datetime(ms):
+    if not ms:
+        return "-"
+    return datetime.fromtimestamp(
+        int(ms) / 1000,
+        tz=timezone.utc
+    ).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def hr(char="─"):
+    width = shutil.get_terminal_size((150, 40)).columns
+    width = max(90, min(width, 180))
+    return col(char * width, DIM)
+
+
+def section(title):
+    print()
+    print(col(f"  {title}", BOLD, CYAN))
+    print(hr())
+
+
+def kv(label, value, label_width=28):
+    print(
+        "  "
+        + col(f"{label:<{label_width}}", DIM)
+        + str(value)
+    )
+
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def visible_len(value):
+    return len(ANSI_RE.sub("", str(value)))
+
+
+def pad_ansi(value, width):
+    value = str(value)
+    return value + (" " * max(0, width - visible_len(value)))
+
+
+def compact_kv(label, value, label_width=23):
+    return (
+        "  "
+        + col(f"{label:<{label_width}}", DIM)
+        + str(value)
+    )
+
+
+def print_columns(left_title, left_lines, right_title, right_lines):
+    # ANSI-aware side-by-side panels for wide, low-height terminals.
+    terminal_width = shutil.get_terminal_size((150, 40)).columns
+    total_width = max(120, min(terminal_width, 180))
+    gap = 4
+    panel_width = (total_width - gap) // 2
+
+    left_heading = col(f"  {left_title}", BOLD, CYAN)
+    right_heading = col(f"  {right_title}", BOLD, CYAN)
+
+    print()
+    print(
+        pad_ansi(left_heading, panel_width)
+        + (" " * gap)
+        + right_heading
+    )
+    print(
+        col("─" * panel_width, DIM)
+        + (" " * gap)
+        + col("─" * panel_width, DIM)
+    )
+
+    rows = max(len(left_lines), len(right_lines))
+    for i in range(rows):
+        left = left_lines[i] if i < len(left_lines) else ""
+        right = right_lines[i] if i < len(right_lines) else ""
+        print(
+            pad_ansi(left, panel_width)
+            + (" " * gap)
+            + right
+        )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Persistent NISP reliability and opportunity tracking
+# ─────────────────────────────────────────────────────────────────────────────
+
+MAX_TRACKED_NISP_HEIGHTS = 4096
+MAX_CLASSIFIED_ROLLUPS = 512
+
+
+def default_nisp_state_file():
+    root = os.environ.get("XDG_STATE_HOME")
+    if not root:
+        root = os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(root, "lithos_dashboard", "nisp_history.json")
+
+
+def empty_nisp_history():
+    return {
+        "version": 2,
+        "trackingStartedAt": None,
+        "trackingStartedHeight": None,
+        "lastObservedAt": None,
+        "lastHeight": None,
+        "lastHeld": None,
+        "observedHeights": 0,
+        "lapseEvents": 0,
+        "lapseHeights": 0,
+        "lastLapseHeight": None,
+        "lastRecoveryHeight": None,
+        "lastLapseCountedHeight": None,
+        "currentLapseHeights": 0,
+        "longestLapseHeights": 0,
+        "heightStates": {},
+        "opportunityTrackingStartedHeight": None,
+        "classifiedRollups": {},
+        "rollupsObservedWithNispStatus": 0,
+        "rollupsEligible": 0,
+        "rollupsMissed": 0,
+        "missedRollupInitialNanoErg": "0",
+        "lastMissedRollupHeight": None,
+    }
+
+
+def load_nisp_history(path):
+    state = empty_nisp_history()
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            saved = json.load(fh)
+
+        if isinstance(saved, dict) and saved.get("version") in (1, 2):
+            # Version 1 did not preserve per-height states. Its aggregate lapse
+            # counters remain useful, while rollup opportunity accounting starts
+            # from the first v2 observation.
+            state.update(saved)
+            state["version"] = 2
+
+            if not isinstance(state.get("heightStates"), dict):
+                state["heightStates"] = {}
+            if not isinstance(state.get("classifiedRollups"), dict):
+                state["classifiedRollups"] = {}
+
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, TypeError):
+        # A damaged state file must never stop the dashboard.
+        pass
+
+    return state
+
+
+def save_nisp_history(path, state):
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def remember_height_state(state, height, held):
+    states = state.setdefault("heightStates", {})
+    states[str(height)] = bool(held)
+
+    if len(states) > MAX_TRACKED_NISP_HEIGHTS:
+        ordered = sorted(states, key=lambda h: integer(h))
+        for old in ordered[:-MAX_TRACKED_NISP_HEIGHTS]:
+            states.pop(old, None)
+
+
+def classify_rollup_opportunities(state, stats_doc):
+    """
+    Correlate exact confirmed Lithos genesis heights from /stats with the
+    NISP state we actually observed at those same rollup-start heights.
+
+    This intentionally does not guess across dashboard downtime. A rollup is
+    classified only when its exact height exists in heightStates.
+    """
+    mining = (stats_doc or {}).get("mining") or {}
+    blocks = mining.get("blocks") or []
+
+    if not isinstance(blocks, list):
+        return
+
+    states = state.setdefault("heightStates", {})
+    classified = state.setdefault("classifiedRollups", {})
+
+    current_keys = set()
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        txid = safe_text(block.get("transactionId", ""))
+        block_id = safe_text(block.get("blockId", ""))
+        holding_id = safe_text(block.get("holdingBoxId", ""))
+        height = integer(block.get("height"))
+        key = txid or holding_id or f"{block_id}:{height}"
+        if key:
+            current_keys.add(key)
+
+    # /stats returns every recent Lithos record unless its documented 50-record
+    # cap is hit. When the list is complete, remove a previously classified
+    # record that disappeared inside the current recent range after a reorg.
+    if len(blocks) < 50:
+        recent_from = integer(mining.get("recentFromHeight"))
+        source_height = integer(mining.get("sourceHeight"))
+        for key, record in list(classified.items()):
+            height = integer((record or {}).get("height"))
+            if (
+                recent_from > 0
+                and source_height >= recent_from
+                and recent_from <= height <= source_height
+                and key not in current_keys
+            ):
+                state["rollupsObservedWithNispStatus"] = max(
+                    0,
+                    integer(state.get("rollupsObservedWithNispStatus")) - 1
+                )
+                if bool((record or {}).get("held")):
+                    state["rollupsEligible"] = max(
+                        0,
+                        integer(state.get("rollupsEligible")) - 1
+                    )
+                else:
+                    state["rollupsMissed"] = max(
+                        0,
+                        integer(state.get("rollupsMissed")) - 1
+                    )
+                    state["missedRollupInitialNanoErg"] = str(
+                        max(
+                            0,
+                            integer(state.get("missedRollupInitialNanoErg"))
+                            - integer((record or {}).get("initialHoldingNanoErg"))
+                        )
+                    )
+                classified.pop(key, None)
+
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+
+        height = integer(block.get("height"))
+        if height <= 0 or str(height) not in states:
+            continue
+
+        txid = safe_text(block.get("transactionId", ""))
+        block_id = safe_text(block.get("blockId", ""))
+        holding_id = safe_text(block.get("holdingBoxId", ""))
+
+        # transactionId is canonical for one genesis. Fall back to the holding
+        # id or block/height only if an older client omitted it.
+        key = txid or holding_id or f"{block_id}:{height}"
+        if not key or key in classified:
+            continue
+
+        held = bool(states[str(height)])
+        initial = max(0, integer(block.get("initialHoldingNanoErg")))
+
+        classified[key] = {
+            "height": height,
+            "held": held,
+            "initialHoldingNanoErg": str(initial),
+            "blockId": block_id,
+        }
+
+        state["rollupsObservedWithNispStatus"] = (
+            integer(state.get("rollupsObservedWithNispStatus")) + 1
+        )
+
+        if held:
+            state["rollupsEligible"] = integer(state.get("rollupsEligible")) + 1
+        else:
+            state["rollupsMissed"] = integer(state.get("rollupsMissed")) + 1
+            state["missedRollupInitialNanoErg"] = str(
+                integer(state.get("missedRollupInitialNanoErg")) + initial
+            )
+            state["lastMissedRollupHeight"] = height
+
+    # We only need IDs long enough to outlive /stats' recent-block window.
+    # Totals above remain cumulative after old IDs are discarded.
+    if len(classified) > MAX_CLASSIFIED_ROLLUPS:
+        ordered = sorted(
+            classified.items(),
+            key=lambda item: integer((item[1] or {}).get("height"))
+        )
+        for key, _ in ordered[:-MAX_CLASSIFIED_ROLLUPS]:
+            classified.pop(key, None)
+
+
+def update_nisp_history(path, workers, stats_doc=None):
+    state = load_nisp_history(path)
+    nisp = workers.get("nisp") or {}
+
+    height = integer(nisp.get("atHeight"))
+    if height > 0:
+        held = bool(nisp.get("held"))
+        now_ms = integer(
+            workers.get("observedAt"),
+            int(time.time() * 1000)
+        )
+
+        last_height = state.get("lastHeight")
+        last_held = state.get("lastHeld")
+
+        if state.get("trackingStartedHeight") is None:
+            state["trackingStartedHeight"] = height
+            state["trackingStartedAt"] = now_ms
+            state["observedHeights"] = 1
+        elif last_height is not None and height > integer(last_height):
+            # Count unique forward-moving heights. If polling skipped a height,
+            # do not guess whether that unseen height was held or unheld.
+            state["observedHeights"] = (
+                integer(state.get("observedHeights")) + 1
+            )
+
+        entered_lapse = (
+            not held
+            and (last_held is None or bool(last_held))
+        )
+
+        if entered_lapse:
+            state["lapseEvents"] = integer(state.get("lapseEvents")) + 1
+            state["lastLapseHeight"] = height
+
+        if not held:
+            # Count each height at most once even when polled repeatedly.
+            if state.get("lastLapseCountedHeight") != height:
+                state["lapseHeights"] = integer(state.get("lapseHeights")) + 1
+                state["lastLapseCountedHeight"] = height
+
+                if (
+                    last_height is not None
+                    and integer(last_height) == height - 1
+                    and last_held is False
+                ):
+                    state["currentLapseHeights"] = (
+                        integer(state.get("currentLapseHeights")) + 1
+                    )
+                else:
+                    state["currentLapseHeights"] = 1
+
+                state["longestLapseHeights"] = max(
+                    integer(state.get("longestLapseHeights")),
+                    integer(state.get("currentLapseHeights")),
+                )
+        else:
+            if last_held is False:
+                state["lastRecoveryHeight"] = height
+            state["currentLapseHeights"] = 0
+
+        remember_height_state(state, height, held)
+
+        if state.get("opportunityTrackingStartedHeight") is None:
+            state["opportunityTrackingStartedHeight"] = height
+
+        # Do not move the persistent cursor backwards across a short reorg.
+        if last_height is None or height >= integer(last_height):
+            state["lastHeight"] = height
+            state["lastHeld"] = held
+
+        state["lastObservedAt"] = now_ms
+
+    classify_rollup_opportunities(state, stats_doc)
+    save_nisp_history(path, state)
+    return state
+
+
+def estimate_missed_reward(state, totals, commitment):
+    """
+    Roughly value missed rollups using the retained mature-rollup average.
+
+    payoutReady.valueNanoErg is the whole rollup's ERG reward and
+    payoutReady.claimedScore is its total payout score. For a rollup we missed,
+    model our hypothetical share as ownScore / (averageExistingScore + ownScore).
+
+    This is deliberately an estimate: the missed rollup's eventual score and
+    final top-ups are not known at genesis time.
+    """
+    missed = integer(state.get("rollupsMissed"))
+    if missed <= 0:
+        return None
+
+    payout_count = num(totals, "rollup.payoutReady.count")
+    total_reward = erg(totals, "rollup.payoutReady.valueNanoErg")
+    total_score = dec(totals.get("rollup.payoutReady.claimedScore", "0"))
+
+    in_force = commitment.get("inForce") or {}
+    own_score = dec(in_force.get("score", "0"))
+
+    if (
+        payout_count <= 0
+        or total_reward <= 0
+        or total_score <= 0
+        or own_score <= 0
+    ):
+        return None
+
+    avg_reward = total_reward / Decimal(payout_count)
+    avg_existing_score = total_score / Decimal(payout_count)
+    share = own_score / (avg_existing_score + own_score)
+    estimated = Decimal(missed) * avg_reward * share
+
+    return {
+        "erg": estimated,
+        "sharePct": share * Decimal(100),
+        "sampleRollups": payout_count,
+        "avgReward": avg_reward,
+    }
+
+
+def render_nisp_history(state, opportunity_estimate=None):
+    observed = integer(state.get("observedHeights"))
+    lapse_heights = integer(state.get("lapseHeights"))
+    events = integer(state.get("lapseEvents"))
+    current = integer(state.get("currentLapseHeights"))
+    longest = integer(state.get("longestLapseHeights"))
+
+    availability = (
+        100.0 * max(0, observed - lapse_heights) / observed
+        if observed else 100.0
+    )
+
+    if availability >= 95.0:
+        availability_color = GREEN
+    elif availability >= 85.0:
+        availability_color = YELLOW
+    else:
+        availability_color = RED
+
+    kv(
+        "NISP availability",
+        col(f"{availability:.2f}%", BOLD, availability_color)
+        + f"  ({max(0, observed - lapse_heights):,}/{observed:,} observed heights)"
+    )
+
+    kv(
+        "NISP lapse events",
+        col(f"{events:,}", GREEN if events == 0 else YELLOW)
+    )
+
+    kv(
+        "Heights with lapse",
+        col(
+            f"{lapse_heights:,} / {observed:,} observed",
+            GREEN if lapse_heights == 0 else YELLOW
+        )
+    )
+
+    if current:
+        kv(
+            "Current lapse",
+            col(f"{current:,} observed height(s)", RED, BOLD)
+        )
+
+    kv(
+        "Longest lapse",
+        col(
+            f"{longest:,} observed height(s)",
+            GREEN if longest == 0 else YELLOW
+        )
+    )
+
+    started = state.get("trackingStartedHeight")
+    if started:
+        kv("NISP tracking since", f"height {integer(started):,}")
+
+    last_lapse = state.get("lastLapseHeight")
+    if last_lapse:
+        kv("Last lapse observed", f"height {integer(last_lapse):,}")
+
+    rollups = integer(state.get("rollupsObservedWithNispStatus"))
+    eligible = integer(state.get("rollupsEligible"))
+    missed = integer(state.get("rollupsMissed"))
+
+    print()
+
+    kv(
+        "Rollups with NISP sample",
+        f"{rollups:,}  ({eligible:,} eligible / {missed:,} unheld)"
+    )
+
+    kv(
+        "Rollups while unheld",
+        col(
+            f"{missed:,}",
+            GREEN if missed == 0 else RED,
+            BOLD if missed else GREEN
+        )
+    )
+
+    missed_initial = (
+        Decimal(integer(state.get("missedRollupInitialNanoErg"))) / NANO
+    )
+    kv(
+        "Missed initial pool value",
+        col(
+            f"{fmt_erg(missed_initial)} ERG",
+            GREEN if missed == 0 else YELLOW
+        )
+        + col("  (pool value, not personal loss)", DIM)
+    )
+
+    if opportunity_estimate is not None:
+        kv(
+            "Est. miner reward missed",
+            col(
+                f"{fmt_erg(opportunity_estimate['erg'])} ERG",
+                RED if missed else GREEN,
+                BOLD
+            )
+        )
+        kv(
+            "Opportunity model",
+            col(
+                f"{float(opportunity_estimate['sharePct']):.1f}% modeled share; "
+                f"{opportunity_estimate['sampleRollups']} mature rollup sample",
+                DIM
+            )
+        )
+
+    opportunity_start = state.get("opportunityTrackingStartedHeight")
+    if opportunity_start:
+        kv(
+            "Opportunity tracking",
+            f"since height {integer(opportunity_start):,}"
+        )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Render current mining state
+# ─────────────────────────────────────────────────────────────────────────────
+
+def render_commitment(c):
+    state = str(c.get("state", "unknown"))
+    height = integer(c.get("height"))
+    config_diff = c.get("configDiff", "-")
+    can_commit = c.get("canCommit", False)
+    blocked = c.get("blockedReason")
+
+    if state == "active":
+        state_badge = badge("ACTIVE", "good")
+    elif state in ("waiting", "registering"):
+        state_badge = badge(state.upper(), "warn")
+    else:
+        state_badge = badge(state.upper(), "bad")
+
+    kv("Commitment state", state_badge)
+    kv("Chain height", col(f"{height:,}", BOLD, WHITE))
+    kv("Configured difficulty", col(config_diff, BOLD, CYAN))
+
+    inflight = c.get("inFlight")
+    pending = c.get("pending")
+    inforce = c.get("inForce")
+
+    if inforce:
+        kv(
+            "In-force difficulty",
+            col(inforce.get("diff", "-"), BOLD, GREEN)
+        )
+
+    if pending:
+        served = integer(pending.get("servedFromHeight"))
+        force = integer(pending.get("inForceFromHeight"))
+
+        kv(
+            "Pending difficulty",
+            col(pending.get("diff", "-"), BOLD, YELLOW)
+        )
+
+        if served:
+            remain = max(0, served - height)
+            color = GREEN if remain == 0 else YELLOW
+            kv(
+                "Stratum serves in",
+                col(f"{remain:,} blocks  @ {served:,}", color)
+            )
+
+        if force:
+            remain = max(0, force - height)
+            color = GREEN if remain == 0 else YELLOW
+            kv(
+                "In force in",
+                col(f"{remain:,} blocks  @ {force:,}", color)
+            )
+
+    if inflight:
+        kv("In-flight commitment", col(str(inflight), YELLOW))
+
+    replaceable = integer(c.get("replaceableFromHeight"))
+    if replaceable:
+        remaining = max(0, replaceable - height)
+        kv(
+            "Next change allowed",
+            f"{remaining:,} blocks  @ {replaceable:,}"
+        )
+
+    if not can_commit and blocked:
+        kv("Commit control", col(blocked, YELLOW))
+
+
+def render_workers(w, nisp_history, opportunity_estimate):
+    accepted = integer(w.get("acceptedShares"))
+    rejected = integer(w.get("rejectedShares"))
+    supers = integer(w.get("superShares"))
+    sph = dec(w.get("superSharesPerHour"))
+    candidates = integer(w.get("blockCandidates"))
+
+    nisp = w.get("nisp") or {}
+    held = bool(nisp.get("held"))
+    nisp_count = integer(nisp.get("superSharesInWindow"))
+    required = integer(nisp.get("required"), 10)
+    blocks_remaining = nisp.get("blocksRemaining")
+    valid_through = nisp.get("validThroughHeight")
+
+    if rejected == 0:
+        share_text = (
+            col(f"{accepted:,} accepted", GREEN, BOLD)
+            + " / "
+            + col("0 rejected", GREEN)
+        )
+    else:
+        share_text = (
+            col(f"{accepted:,} accepted", GREEN)
+            + " / "
+            + col(f"{rejected:,} rejected", RED, BOLD)
+        )
+
+    kv("Shares this session", share_text)
+    kv("Super shares", col(f"{supers:,}", BOLD, CYAN))
+    kv("Super shares / hour", col(fmt_rate(sph), BOLD, CYAN))
+
+    if candidates:
+        kv("Block candidates", col(f"{candidates:,}", MAGENTA))
+
+    if held:
+        nisp_text = badge("NISP HELD", "good")
+    else:
+        nisp_text = badge("NISP NOT HELD", "bad")
+
+    nisp_text += f"   {nisp_count}/{required}"
+    kv("NISP status", nisp_text)
+
+    if blocks_remaining is not None:
+        color = GREEN if integer(blocks_remaining) >= 15 else YELLOW
+        kv(
+            "NISP coverage",
+            col(
+                f"{integer(blocks_remaining)} blocks remaining"
+                + (
+                    f"  through {integer(valid_through):,}"
+                    if valid_through else ""
+                ),
+                color
+            )
+        )
+
+    print()
+    render_nisp_history(nisp_history, opportunity_estimate)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Ergo network / Lithos adoption tracking
+# ─────────────────────────────────────────────────────────────────────────────
+
+ADOPTION_WINDOWS = (100, 500, 1000)
+ADOPTION_MAX_BLOCKS = max(ADOPTION_WINDOWS)
+CHAIN_SLICE_BATCH = 128
+
+
+def default_adoption_state_file():
+    root = os.environ.get("XDG_STATE_HOME")
+    if not root:
+        root = os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(
+        root,
+        "lithos_dashboard",
+        "adoption_history.json"
+    )
+
+
+def empty_adoption_state():
+    return {
+        "version": 1,
+        "holdingErgoTree": None,
+        "lastTip": None,
+        "records": {},
+    }
+
+
+def load_adoption_state(path):
+    state = empty_adoption_state()
+
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            saved = json.load(fh)
+
+        if isinstance(saved, dict) and saved.get("version") == 1:
+            state.update(saved)
+
+        if not isinstance(state.get("records"), dict):
+            state["records"] = {}
+
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, TypeError):
+        pass
+
+    return state
+
+
+def save_adoption_state(path, state):
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+
+    tmp = path + ".tmp"
+
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def discover_holding_tree(node_base, stats_doc, state):
+    """
+    Learn the canonical Lithos Holding ErgoTree from a confirmed genesis
+    transaction reported by the local Lithos client.
+
+    Once learned it is persisted, so a temporary lack of recent Lithos blocks
+    does not disable network adoption tracking.
+    """
+    mining = (stats_doc or {}).get("mining") or {}
+    blocks = mining.get("blocks") or []
+
+    if isinstance(blocks, list):
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+
+            txid = safe_text(block.get("transactionId", "")).strip()
+            if not txid:
+                continue
+
+            try:
+                tx = api_get(
+                    node_base,
+                    "/blockchain/transaction/byId/"
+                    + urllib.parse.quote(txid, safe=""),
+                    timeout=8
+                )
+            except Exception:
+                continue
+
+            outputs = tx.get("outputs") or []
+            if not outputs or not isinstance(outputs[0], dict):
+                continue
+
+            tree = safe_text(outputs[0].get("ergoTree", "")).strip()
+            if tree:
+                return tree
+
+    cached = safe_text(state.get("holdingErgoTree") or "").strip()
+    if cached:
+        return cached
+
+    raise ValueError(
+        "cannot learn Lithos Holding contract: no recent confirmed genesis "
+        "is available and no cached fingerprint exists"
+    )
+
+
+def fetch_chain_headers(node_base, start_height, end_height):
+    """Read a height window using bounded Ergo 6.0.6 chain slices.
+
+    Despite the OpenAPI range description, Ergo 6.0.6's implementation
+    returns heights (fromHeight, toHeight]. The requested inclusive
+    window [first, last] therefore uses (first - 1, last) on the wire.
+    Keep the global 2 MiB response guard intact.
+    """
+    if end_height < start_height:
+        return []
+
+    headers = []
+    for first in range(start_height, end_height + 1, CHAIN_SLICE_BATCH):
+        after_last = min(first + CHAIN_SLICE_BATCH, end_height + 1)
+        page = api_get(
+            node_base,
+            "/blocks/chainSlice",
+            params={"fromHeight": first - 1, "toHeight": after_last - 1},
+            timeout=8
+        )
+
+        if not isinstance(page, list):
+            raise ValueError(
+                f"Ergo chainSlice returned a non-list response "
+                f"for heights {first}..{after_last - 1}"
+            )
+
+        batch = [
+            h for h in page
+            if isinstance(h, dict)
+            and first <= integer(h.get("height")) < after_last
+        ]
+        batch.sort(key=lambda h: integer(h.get("height")))
+
+        # Length alone is insufficient: duplicate heights can conceal gaps.
+        heights = [integer(h.get("height")) for h in batch]
+        if heights != list(range(first, after_last)):
+            raise ValueError(
+                f"Ergo chainSlice has missing or duplicate canonical headers "
+                f"for heights {first}..{after_last - 1}"
+            )
+
+        headers.extend(batch)
+
+    return headers
+
+
+def transaction_is_lithos_genesis(tx, holding_tree):
+    if not isinstance(tx, dict):
+        return False
+
+    inputs = tx.get("inputs") or []
+    outputs = tx.get("outputs") or []
+
+    if not inputs or not outputs:
+        return False
+
+    if not isinstance(inputs[0], dict) or not isinstance(outputs[0], dict):
+        return False
+
+    out0 = outputs[0]
+
+    # Every Lithos genesis creates its Holding output at output zero.
+    if safe_text(out0.get("ergoTree", "")) != holding_tree:
+        return False
+
+    assets = out0.get("assets") or []
+    if not assets or not isinstance(assets[0], dict):
+        return False
+
+    # The rollup NFT is minted from input zero's collateral box ID.
+    token_id = safe_text(assets[0].get("tokenId", ""))
+    input_id = safe_text(inputs[0].get("boxId", ""))
+
+    return bool(token_id and input_id and token_id == input_id)
+
+
+def classify_ergo_block(node_base, header, holding_tree):
+    block_id = safe_text(header.get("id", "")).strip()
+    if not block_id:
+        raise ValueError("canonical Ergo header is missing its block id")
+
+    block_txs = api_get(
+        node_base,
+        "/blocks/"
+        + urllib.parse.quote(block_id, safe="")
+        + "/transactions",
+        timeout=15,
+        # Ergo returns the entire block's transactions in one unpaged reply.
+        # Only this endpoint gets an elevated limit; all other APIs stay 2 MiB.
+        max_response_bytes=MAX_BLOCK_TX_RESPONSE_BYTES
+    )
+
+    transactions = block_txs.get("transactions") or []
+    is_lithos = any(
+        transaction_is_lithos_genesis(tx, holding_tree)
+        for tx in transactions
+    )
+
+    lender_pk = ""
+    if is_lithos:
+        pow_solutions = header.get("powSolutions") or {}
+        lender_pk = safe_text(pow_solutions.get("pk", "")).strip()
+
+    return {
+        "blockId": block_id,
+        "lithos": bool(is_lithos),
+        "lenderPk": lender_pk,
+    }
+
+
+def network_hashrate_from_difficulty(doc):
+    current = (doc or {}).get("current") or {}
+    hps = dec(current.get("hashesPerSecond"))
+
+    if hps > 0:
+        return hps
+
+    epochs = (doc or {}).get("epochs") or []
+    if isinstance(epochs, list):
+        for epoch in reversed(epochs):
+            if not isinstance(epoch, dict):
+                continue
+            hps = dec(epoch.get("hashesPerSecond"))
+            if hps > 0:
+                return hps
+
+    return Decimal(0)
+
+
+def fmt_hashrate(hps):
+    value = dec(hps)
+
+    units = (
+        (Decimal("1000000000000000"), "PH/s"),
+        (Decimal("1000000000000"), "TH/s"),
+        (Decimal("1000000000"), "GH/s"),
+        (Decimal("1000000"), "MH/s"),
+        (Decimal("1000"), "KH/s"),
+    )
+
+    for scale, name in units:
+        if value >= scale:
+            return f"{value / scale:,.2f} {name}"
+
+    return f"{value:,.0f} H/s"
+
+
+def summarize_adoption(state, network_hps):
+    tip = integer(state.get("lastTip"))
+    records = state.get("records") or {}
+
+    result = {
+        "tip": tip,
+        "networkHashrate": network_hps,
+        "windows": {},
+    }
+
+    for window in ADOPTION_WINDOWS:
+        first = tip - window + 1
+
+        selected = []
+        for height_s, record in records.items():
+            height = integer(height_s)
+            if first <= height <= tip and isinstance(record, dict):
+                selected.append(record)
+
+        scanned = len(selected)
+        lithos = sum(
+            1 for record in selected
+            if bool(record.get("lithos"))
+        )
+
+        lender_keys = {
+            safe_text(record.get("lenderPk", ""))
+            for record in selected
+            if bool(record.get("lithos"))
+            and safe_text(record.get("lenderPk", ""))
+        }
+
+        share = (
+            Decimal(lithos) / Decimal(scanned)
+            if scanned else Decimal(0)
+        )
+
+        result["windows"][window] = {
+            "scanned": scanned,
+            "lithos": lithos,
+            "share": share,
+            "impliedHashrate": network_hps * share,
+            "uniqueLenders": len(lender_keys),
+            "complete": scanned == window,
+        }
+
+    return result
+
+
+def update_network_adoption(
+    node_base,
+    stats_doc,
+    difficulty_doc,
+    state_file
+):
+    """
+    Maintain a canonical rolling 1,000-block classifier.
+
+    First run fetches transaction contents for the entire window. Later runs
+    fetch the 1,000 lightweight headers to verify canonicality, but transaction
+    contents are fetched only for new or reorged block IDs.
+    """
+    state = load_adoption_state(state_file)
+
+    holding_tree = discover_holding_tree(
+        node_base,
+        stats_doc,
+        state
+    )
+
+    old_tree = safe_text(state.get("holdingErgoTree") or "")
+    if old_tree and old_tree != holding_tree:
+        # A protocol contract change invalidates classifications made against
+        # the previous Holding ErgoTree.
+        state["records"] = {}
+        state["lastTip"] = None
+
+    state["holdingErgoTree"] = holding_tree
+
+    info = api_get(node_base, "/info", timeout=8)
+    tip = integer(info.get("fullHeight"))
+
+    if tip <= 0:
+        raise ValueError("Ergo node did not report a usable fullHeight")
+
+    records = state.setdefault("records", {})
+
+    # Nothing on-chain has changed since the previous dashboard refresh.
+    if integer(state.get("lastTip")) == tip and records:
+        return summarize_adoption(
+            state,
+            network_hashrate_from_difficulty(difficulty_doc)
+        )
+
+    start = max(1, tip - ADOPTION_MAX_BLOCKS + 1)
+    headers = fetch_chain_headers(node_base, start, tip)
+
+    canonical_heights = set()
+
+    for header in headers:
+        if not isinstance(header, dict):
+            continue
+
+        height = integer(header.get("height"))
+        block_id = safe_text(header.get("id", "")).strip()
+
+        if height <= 0 or not block_id:
+            continue
+
+        canonical_heights.add(height)
+
+        old = records.get(str(height))
+        if (
+            isinstance(old, dict)
+            and safe_text(old.get("blockId", "")) == block_id
+        ):
+            continue
+
+        records[str(height)] = classify_ergo_block(
+            node_base,
+            header,
+            holding_tree
+        )
+
+    # Remove anything outside the rolling window or displaced by a reorg.
+    for height_s in list(records):
+        height = integer(height_s)
+        if (
+            height < start
+            or height > tip
+            or height not in canonical_heights
+        ):
+            records.pop(height_s, None)
+
+    state["lastTip"] = tip
+    save_adoption_state(state_file, state)
+
+    return summarize_adoption(
+        state,
+        network_hashrate_from_difficulty(difficulty_doc)
+    )
+
+
+def render_network_adoption(adoption):
+    error = adoption.get("error")
+    if error:
+        print(
+            col(
+                "  Network adoption unavailable: " + safe_text(error),
+                YELLOW
+            )
+        )
+        return
+
+    network_hps = dec(adoption.get("networkHashrate"))
+
+    if network_hps > 0:
+        kv(
+            "Ergo network hashrate",
+            col(fmt_hashrate(network_hps), BOLD, WHITE)
+            + col("  (current difficulty epoch)", DIM)
+        )
+
+    windows = adoption.get("windows") or {}
+
+    for window in ADOPTION_WINDOWS:
+        row = windows.get(window) or {}
+
+        scanned = integer(row.get("scanned"))
+        lithos = integer(row.get("lithos"))
+        share = dec(row.get("share")) * Decimal(100)
+        lenders = integer(row.get("uniqueLenders"))
+        implied = dec(row.get("impliedHashrate"))
+
+        if share >= Decimal("10"):
+            share_color = GREEN
+        elif share >= Decimal("3"):
+            share_color = CYAN
+        else:
+            share_color = WHITE
+
+        value = (
+            f"{lithos:,} Lithos / {scanned:,}"
+            + "   "
+            + col(f"{share:.2f}%", BOLD, share_color)
+        )
+
+        if network_hps > 0:
+            value += (
+                "   "
+                + col("~" + fmt_hashrate(implied), CYAN)
+            )
+
+        value += f"   {lenders:,} lender"
+        if lenders != 1:
+            value += "s"
+
+        if not bool(row.get("complete")):
+            value += col("  (partial)", YELLOW)
+
+        kv(f"Last {window} blocks", value)
+
+    kv(
+        "Detection",
+        col(
+            "canonical Lithos genesis + Holding-contract fingerprint",
+            DIM
+        )
+    )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Network / pool economics
+# ─────────────────────────────────────────────────────────────────────────────
+
+def economics(t):
+    lithos_blocks = num(t, "lithos.blocks")
+    chain_blocks = num(t, "chain.blocks")
+
+    genesis = erg(t, "holding.genesisNanoErg")
+    topup = erg(t, "rollup.topUp.valueNanoErg")
+    priority = erg(t, "lithos.priorityFeeNanoErg")
+
+    payout_reward = erg(t, "network.payout.rewardNanoErg")
+    payout_gross = erg(t, "network.payout.grossNanoErg")
+
+    dex_lithos_gross = erg(t, "batching.lithosdex.grossNanoErg")
+    dex_ergo_gross = erg(t, "batching.ergodex.grossNanoErg")
+    dex_gross = dex_lithos_gross + dex_ergo_gross
+
+    dex_lithos_net = erg(t, "batching.lithosdex.afterTransactionFeesNanoErg")
+    dex_ergo_net = erg(t, "batching.ergodex.afterTransactionFeesNanoErg")
+    dex_net = dex_lithos_net + dex_ergo_net
+
+    pool_dex = (
+        erg(t, "pool.batching.lithosdex.grossNanoErg")
+        + erg(t, "pool.batching.ergodex.grossNanoErg")
+    )
+
+    local_dex_net = (
+        erg(t, "local.batching.lithosdex.afterTransactionFeesNanoErg")
+        + erg(t, "local.batching.ergodex.afterTransactionFeesNanoErg")
+    )
+
+    local_payout = erg(t, "local.payout.rewardNanoErg")
+
+    other_topup = max(Decimal(0), topup - pool_dex)
+
+    initial_per_block = (
+        genesis / lithos_blocks
+        if lithos_blocks else Decimal(0)
+    )
+
+    topup_per_block = (
+        topup / lithos_blocks
+        if lithos_blocks else Decimal(0)
+    )
+
+    inflow_per_block = (
+        (genesis + topup) / lithos_blocks
+        if lithos_blocks else Decimal(0)
+    )
+
+    boost = (
+        topup / genesis * Decimal(100)
+        if genesis else Decimal(0)
+    )
+
+    return {
+        "lithos_blocks": lithos_blocks,
+        "chain_blocks": chain_blocks,
+        "genesis": genesis,
+        "topup": topup,
+        "priority": priority,
+        "payout_reward": payout_reward,
+        "payout_gross": payout_gross,
+        "dex_gross": dex_gross,
+        "dex_net": dex_net,
+        "pool_dex": pool_dex,
+        "local_dex_net": local_dex_net,
+        "local_payout": local_payout,
+        "other_topup": other_topup,
+        "initial_per_block": initial_per_block,
+        "topup_per_block": topup_per_block,
+        "inflow_per_block": inflow_per_block,
+        "boost": boost,
+    }
+
+
+def render_economics(e, span_days):
+    kv(
+        "Lithos blocks",
+        col(f"{e['lithos_blocks']:,}", BOLD, WHITE)
+    )
+
+    kv(
+        "Initial holding",
+        col(f"{fmt_erg(e['genesis'])} ERG", BOLD, CYAN)
+    )
+
+    kv(
+        "Candidate top-ups",
+        col(f"{fmt_erg(e['topup'])} ERG", BOLD, GREEN)
+    )
+
+    if e["genesis"] > 0:
+        boost_color = GREEN if e["boost"] > 0 else WHITE
+        kv(
+            "Top-up boost",
+            col(fmt_pct(e["boost"]), BOLD, boost_color)
+            + " vs initial holdings"
+        )
+
+    kv(
+        "Initial / Lithos block",
+        f"{fmt_erg(e['initial_per_block'])} ERG"
+    )
+
+    kv(
+        "Top-up / Lithos block",
+        col(f"{fmt_erg(e['topup_per_block'])} ERG", GREEN)
+    )
+
+    kv(
+        "Holding inflow / block",
+        col(
+            f"{fmt_erg(e['inflow_per_block'])} ERG",
+            BOLD,
+            GREEN
+        )
+    )
+
+    print()
+
+    kv(
+        "Priority bids observed",
+        f"{fmt_erg(e['priority'])} ERG"
+    )
+
+    kv(
+        "DEX gross executor fees",
+        f"{fmt_erg(e['dex_gross'])} ERG"
+    )
+
+    kv(
+        "DEX after tx fees",
+        f"{fmt_erg(e['dex_net'])} ERG"
+    )
+
+    kv(
+        "DEX revenue into pool",
+        f"{fmt_erg(e['pool_dex'])} ERG"
+    )
+
+    kv(
+        "Other candidate top-up",
+        col(f"{fmt_erg(e['other_topup'])} ERG", MAGENTA)
+        + col("  (rent / other candidate revenue)", DIM)
+    )
+
+    print()
+
+    kv(
+        "Network payout rewards",
+        f"{fmt_erg(e['payout_reward'])} ERG"
+    )
+
+    kv(
+        "Local realized payout",
+        col(
+            f"{fmt_erg(e['local_payout'])} ERG",
+            BOLD,
+            GREEN if e["local_payout"] > 0 else YELLOW
+        )
+    )
+
+    kv(
+        "Local direct DEX net",
+        col(
+            f"{fmt_erg(e['local_dex_net'])} ERG",
+            GREEN if e["local_dex_net"] > 0 else WHITE
+        )
+    )
+
+    if span_days > 0:
+        kv(
+            "Retained history span",
+            f"{span_days:.2f} days"
+        )
+
+        if e["lithos_blocks"]:
+            kv(
+                "Lithos blocks / day",
+                f"{e['lithos_blocks'] / span_days:.2f}"
+            )
+
+        kv(
+            "Pool top-ups / day",
+            col(
+                f"{float(e['topup']) / span_days:.3f} ERG/day",
+                GREEN
+            )
+        )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Local mining income projections (ERG and LIT)
+# ─────────────────────────────────────────────────────────────────────────────
+
+LIT_BASE_UNITS = Decimal(1000000000)  # Confirmed mainnet LIT: 9 decimals
+
+
+def income_median(values):
+    ordered = sorted(values)
+    n = len(ordered)
+    if not n:
+        return None
+    if n % 2:
+        return ordered[n // 2]
+    return (ordered[n // 2 - 1] + ordered[n // 2]) / 2
+
+
+def calculate_monthly_income(totals, ledger, span_days):
+    """A conditional *gross* 30-day model from local paid and pending claims.
+
+    The retained-history submission count estimates future eligible-claim frequency.
+    Typical ERG per claim is the median of confirmed rewards and evaluation/payout
+    estimates (robust to the currently observed exceptional evaluation claim).
+    The all-claims scenario uses the arithmetic mean including exceptional claims.
+    LIT projections use confirmed LIT rewards only; holding claims are unpriced.
+    No bond refunds, pool-wide revenue or USD conversion enter these estimates.
+    """
+    if not isinstance(ledger, dict) or ledger.get("error"):
+        return {"error": safe_text((ledger or {}).get("error", "unavailable"))}
+    if ledger.get("status") != "ready":
+        return {"error": "payment ledger not ready"}
+    if span_days < 1:
+        return {"error": "need at least one day of retained statistics"}
+
+    local_submissions = num(totals, "rollup.submission.localCount")
+    payments = ledger.get("payments") or []
+    claims = ledger.get("claims") or []
+    if not isinstance(payments, list) or not isinstance(claims, list):
+        return {"error": "invalid payment ledger response"}
+    if integer(ledger.get("total")) != len(payments):
+        return {"error": "payout ledger incomplete (total does not match fetched payments)"}
+
+    paid_erg = []
+    paid_lit = []
+    for payment in payments:
+        if not isinstance(payment, dict):
+            continue
+        paid_erg.append(max(Decimal(0), dec(payment.get("rewardNanoErg"))) / NANO
+                        + max(Decimal(0), dec(payment.get("surplusNanoErg"))) / NANO)
+        if payment.get("rewardLit") is not None:
+            paid_lit.append(max(Decimal(0), dec(payment["rewardLit"])) / LIT_BASE_UNITS)
+
+    evaluated = []
+    exact_pending = Decimal(0)
+    pending_erg = Decimal(0)
+    holding = 0
+    slashed = 0
+    eval_count = 0
+    exact_count = 0
+    for claim in claims:
+        if not isinstance(claim, dict):
+            continue
+        phase = claim.get("phase")
+        if phase == "slashed":
+            slashed += 1
+            continue
+        if phase == "holding":
+            holding += 1
+            continue
+        reward = claim.get("rewardNanoErg")
+        if phase in ("evaluation", "payout") and reward is not None:
+            value = max(Decimal(0), dec(reward)) / NANO
+            evaluated.append(value)
+            pending_erg += value
+            if phase == "payout" or claim.get("rewardBasis") == "exact":
+                exact_pending += value
+                exact_count += 1
+            else:
+                eval_count += 1
+        else:
+            holding += 1
+
+    # Use the ledger only for sample distribution, and accounting totals for
+    # the full local retained-history rewards (handles reconciliation/reorgs).
+    confirmed_erg = erg(totals, "local.payout.rewardNanoErg") + erg(
+        totals, "local.payout.surplusNanoErg")
+    confirmed_lit = dec(totals.get("local.payout.rewardLit")) / LIT_BASE_UNITS
+    confirmed_count = num(totals, "local.payout.outputs")
+    sample = paid_erg + evaluated
+    sample_median = income_median(sample)
+    lit_median = income_median(paid_lit)
+    claims_per_month = (Decimal(local_submissions) * Decimal(30)
+                        / Decimal(str(span_days)))
+
+    estimate = {
+        "confirmedErg": confirmed_erg,
+        "confirmedLit": confirmed_lit,
+        "confirmedCount": confirmed_count,
+        "pendingErg": pending_erg,
+        "pendingExactErg": exact_pending,
+        "pendingEvaluationCount": eval_count,
+        "pendingExactCount": exact_count,
+        "holdingCount": holding,
+        "slashedCount": slashed,
+        "localSubmissions": local_submissions,
+        "claimsPerMonth": claims_per_month,
+        "paidSample": len(paid_erg),
+        "valuedClaims": len(evaluated),
+        "spanDays": span_days,
+        "baselineErgMonth": sample_median * claims_per_month
+            if sample_median is not None and local_submissions else None,
+        "allClaimsErgMonth": (sum(sample) / Decimal(len(sample))) * claims_per_month
+            if sample and local_submissions else None,
+        "litMonth": lit_median * claims_per_month
+            if lit_median is not None and local_submissions else None,
+        "confidence": "LOW" if len(paid_erg) < 10 or span_days < 7 else (
+            "LIMITED" if len(paid_erg) < 30 or span_days < 21 else "MODERATE"),
+    }
+    return estimate
+
+
+def render_income_projection(model, wide):
+    if model.get("error"):
+        section("PROJECTED MONTHLY MINING INCOME")
+        print(col("  Unavailable: " + safe_text(model["error"]), YELLOW))
+        return
+
+    def shown(value, unit, decimals=2):
+        return (f"~{value:,.{decimals}f} {unit}/mo"
+                if value is not None else "insufficient data")
+
+    left = [
+        compact_kv("Typical ERG / 30d", col(
+            shown(model["baselineErgMonth"], "ERG"), BOLD, GREEN)),
+        compact_kv("All claims ERG / 30d", col(
+            shown(model["allClaimsErgMonth"], "ERG"), CYAN)),
+        compact_kv("LIT / 30d", col(shown(model["litMonth"], "LIT", 1), BOLD, CYAN)),
+        compact_kv("Claims / 30d", f"~{model['claimsPerMonth']:.1f}"),
+        compact_kv("Model confidence", col(model["confidence"], YELLOW)),
+    ]
+    right = [
+        compact_kv("Confirmed rewards", col(
+            f"{model['confirmedErg']:.6f} ERG  +  {model['confirmedLit']:.6f} LIT", GREEN)),
+        compact_kv("Confirmed payouts", str(model["confirmedCount"])),
+        compact_kv("Pending ERG claims", col(f"{model['pendingErg']:.6f} ERG", YELLOW)),
+        compact_kv("Claim phases", f"{model['pendingEvaluationCount']} eval / "
+                   f"{model['pendingExactCount']} exact / {model['holdingCount']} holding"),
+        compact_kv("ERG model samples", f"{model['paidSample']} paid + "
+                   f"{model['valuedClaims']} priced open"),
+    ]
+    if wide:
+        print_columns("PROJECTED MONTHLY INCOME", left,
+                      "CONFIRMED + PENDING REWARDS", right)
+    else:
+        section("PROJECTED MONTHLY MINING INCOME")
+        for item in left + right:
+            print(item)
+    print(col("  Gross conditional estimates; evaluation rewards can change; "
+              "bond refunds excluded; LIT market value is indicative.", DIM))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Wide / low-height layout
+# ─────────────────────────────────────────────────────────────────────────────
+
+WIDE_LAYOUT_MIN_COLUMNS = 140
+
+
+def wide_commitment_and_session(c, w):
+    lines = []
+
+    state = str(c.get("state", "unknown"))
+    height = integer(c.get("height"))
+    config_diff = c.get("configDiff", "-")
+    can_commit = c.get("canCommit", False)
+    blocked = c.get("blockedReason")
+
+    if state == "active":
+        state_badge = badge("ACTIVE", "good")
+    elif state in ("waiting", "registering"):
+        state_badge = badge(state.upper(), "warn")
+    else:
+        state_badge = badge(state.upper(), "bad")
+
+    lines.append(compact_kv("Commitment state", state_badge))
+    lines.append(compact_kv("Chain height", col(f"{height:,}", BOLD, WHITE)))
+    lines.append(compact_kv("Configured difficulty", col(config_diff, BOLD, CYAN)))
+
+    inforce = c.get("inForce")
+    if inforce:
+        lines.append(
+            compact_kv(
+                "In-force difficulty",
+                col(inforce.get("diff", "-"), BOLD, GREEN)
+            )
+        )
+
+    pending = c.get("pending")
+    if pending:
+        lines.append(
+            compact_kv(
+                "Pending difficulty",
+                col(pending.get("diff", "-"), BOLD, YELLOW)
+            )
+        )
+
+    replaceable = integer(c.get("replaceableFromHeight"))
+    if replaceable:
+        remaining = max(0, replaceable - height)
+        lines.append(
+            compact_kv(
+                "Next change allowed",
+                f"{remaining:,} blocks @ {replaceable:,}"
+            )
+        )
+
+    if not can_commit and blocked:
+        lines.append(compact_kv("Commit control", col(blocked, YELLOW)))
+
+    accepted = integer(w.get("acceptedShares"))
+    rejected = integer(w.get("rejectedShares"))
+    supers = integer(w.get("superShares"))
+    sph = dec(w.get("superSharesPerHour"))
+    candidates = integer(w.get("blockCandidates"))
+
+    if rejected == 0:
+        share_text = (
+            col(f"{accepted:,} accepted", GREEN, BOLD)
+            + " / "
+            + col("0 rejected", GREEN)
+        )
+    else:
+        share_text = (
+            col(f"{accepted:,} accepted", GREEN)
+            + " / "
+            + col(f"{rejected:,} rejected", RED, BOLD)
+        )
+
+    lines.append(compact_kv("Shares this session", share_text))
+    lines.append(compact_kv("Super shares", col(f"{supers:,}", BOLD, CYAN)))
+    lines.append(compact_kv("Super shares / hour", col(fmt_rate(sph), BOLD, CYAN)))
+
+    if candidates:
+        lines.append(
+            compact_kv("Block candidates", col(f"{candidates:,}", MAGENTA))
+        )
+
+    nisp = w.get("nisp") or {}
+    held = bool(nisp.get("held"))
+    nisp_count = integer(nisp.get("superSharesInWindow"))
+    required = integer(nisp.get("required"), 10)
+
+    nisp_text = badge(
+        "NISP HELD" if held else "NISP NOT HELD",
+        "good" if held else "bad"
+    )
+    nisp_text += f"  {nisp_count}/{required}"
+    lines.append(compact_kv("NISP status", nisp_text))
+
+    blocks_remaining = nisp.get("blocksRemaining")
+    valid_through = nisp.get("validThroughHeight")
+    if blocks_remaining is not None:
+        remaining = integer(blocks_remaining)
+        coverage = f"{remaining} blocks"
+        if valid_through:
+            coverage += f" through {integer(valid_through):,}"
+        lines.append(
+            compact_kv(
+                "NISP coverage",
+                col(coverage, GREEN if remaining >= 15 else YELLOW)
+            )
+        )
+
+    return lines
+
+
+def wide_nisp_and_adoption(state, opportunity_estimate, adoption):
+    lines = []
+
+    observed = integer(state.get("observedHeights"))
+    lapse_heights = integer(state.get("lapseHeights"))
+    events = integer(state.get("lapseEvents"))
+    current = integer(state.get("currentLapseHeights"))
+    longest = integer(state.get("longestLapseHeights"))
+
+    availability = (
+        100.0 * max(0, observed - lapse_heights) / observed
+        if observed else 100.0
+    )
+
+    if availability >= 95.0:
+        availability_color = GREEN
+    elif availability >= 85.0:
+        availability_color = YELLOW
+    else:
+        availability_color = RED
+
+    lines.append(
+        compact_kv(
+            "NISP availability",
+            col(f"{availability:.2f}%", BOLD, availability_color)
+            + f"  ({max(0, observed - lapse_heights):,}/{observed:,})"
+        )
+    )
+    lines.append(
+        compact_kv(
+            "Lapse events",
+            col(f"{events:,}", GREEN if events == 0 else YELLOW)
+        )
+    )
+    lines.append(
+        compact_kv(
+            "Heights with lapse",
+            col(
+                f"{lapse_heights:,}/{observed:,}",
+                GREEN if lapse_heights == 0 else YELLOW
+            )
+        )
+    )
+
+    if current:
+        lines.append(
+            compact_kv(
+                "Current lapse",
+                col(f"{current:,} height(s)", RED, BOLD)
+            )
+        )
+
+    lines.append(
+        compact_kv(
+            "Longest lapse",
+            col(
+                f"{longest:,} height(s)",
+                GREEN if longest == 0 else YELLOW
+            )
+        )
+    )
+
+    started = state.get("trackingStartedHeight")
+    if started:
+        lines.append(
+            compact_kv("NISP tracking since", f"{integer(started):,}")
+        )
+
+    last_lapse = state.get("lastLapseHeight")
+    if last_lapse:
+        lines.append(
+            compact_kv("Last lapse", f"{integer(last_lapse):,}")
+        )
+
+    rollups = integer(state.get("rollupsObservedWithNispStatus"))
+    eligible = integer(state.get("rollupsEligible"))
+    missed = integer(state.get("rollupsMissed"))
+
+    lines.append(
+        compact_kv(
+            "Rollup NISP sample",
+            f"{rollups:,} ({eligible:,} eligible / {missed:,} unheld)"
+        )
+    )
+
+    missed_initial = (
+        Decimal(integer(state.get("missedRollupInitialNanoErg"))) / NANO
+    )
+    lines.append(
+        compact_kv(
+            "Missed pool value",
+            col(
+                f"{fmt_erg(missed_initial)} ERG",
+                GREEN if missed == 0 else YELLOW
+            )
+        )
+    )
+
+    if opportunity_estimate is not None:
+        lines.append(
+            compact_kv(
+                "Est. reward missed",
+                col(
+                    f"{fmt_erg(opportunity_estimate['erg'])} ERG",
+                    RED if missed else GREEN,
+                    BOLD
+                )
+            )
+        )
+        lines.append(
+            compact_kv(
+                "Opportunity model",
+                col(
+                    f"{float(opportunity_estimate['sharePct']):.1f}% share; "
+                    f"{opportunity_estimate['sampleRollups']} rollups",
+                    DIM
+                )
+            )
+        )
+
+    error = adoption.get("error")
+    if error:
+        lines.append(
+            compact_kv(
+                "Network adoption",
+                col(safe_text(error), YELLOW)
+            )
+        )
+        return lines
+
+    network_hps = dec(adoption.get("networkHashrate"))
+    if network_hps > 0:
+        lines.append(
+            compact_kv(
+                "Ergo network hash",
+                col(fmt_hashrate(network_hps), BOLD, WHITE)
+            )
+        )
+
+    windows = adoption.get("windows") or {}
+    for window in ADOPTION_WINDOWS:
+        row = windows.get(window) or {}
+        scanned = integer(row.get("scanned"))
+        lithos = integer(row.get("lithos"))
+        share = dec(row.get("share")) * Decimal(100)
+        implied = dec(row.get("impliedHashrate"))
+        lenders = integer(row.get("uniqueLenders"))
+
+        if share >= Decimal("10"):
+            share_color = GREEN
+        elif share >= Decimal("3"):
+            share_color = CYAN
+        else:
+            share_color = WHITE
+
+        value = (
+            f"{lithos}/{scanned}  "
+            + col(f"{share:.2f}%", BOLD, share_color)
+        )
+        if network_hps > 0:
+            value += "  " + col("~" + fmt_hashrate(implied), CYAN)
+        value += f"  {lenders} lenders"
+
+        lines.append(compact_kv(f"Last {window} blocks", value))
+
+    return lines
+
+
+def wide_economics_columns(e, span_days):
+    left = [
+        compact_kv("Lithos blocks", col(f"{e['lithos_blocks']:,}", BOLD, WHITE)),
+        compact_kv("Initial holding", col(f"{fmt_erg(e['genesis'])} ERG", BOLD, CYAN)),
+        compact_kv("Candidate top-ups", col(f"{fmt_erg(e['topup'])} ERG", BOLD, GREEN)),
+    ]
+
+    if e["genesis"] > 0:
+        left.append(
+            compact_kv(
+                "Top-up boost",
+                col(
+                    fmt_pct(e["boost"]),
+                    BOLD,
+                    GREEN if e["boost"] > 0 else WHITE
+                )
+                + " vs initial"
+            )
+        )
+
+    left.extend([
+        compact_kv(
+            "Initial / block",
+            f"{fmt_erg(e['initial_per_block'])} ERG"
+        ),
+        compact_kv(
+            "Top-up / block",
+            col(f"{fmt_erg(e['topup_per_block'])} ERG", GREEN)
+        ),
+        compact_kv(
+            "Holding inflow / block",
+            col(f"{fmt_erg(e['inflow_per_block'])} ERG", BOLD, GREEN)
+        ),
+        compact_kv(
+            "Priority bids",
+            f"{fmt_erg(e['priority'])} ERG"
+        ),
+    ])
+
+    right = [
+        compact_kv("DEX gross fees", f"{fmt_erg(e['dex_gross'])} ERG"),
+        compact_kv("DEX after tx fees", f"{fmt_erg(e['dex_net'])} ERG"),
+        compact_kv("DEX into pool", f"{fmt_erg(e['pool_dex'])} ERG"),
+        compact_kv(
+            "Other candidate top-up",
+            col(f"{fmt_erg(e['other_topup'])} ERG", MAGENTA)
+        ),
+        compact_kv("Network payout rewards", f"{fmt_erg(e['payout_reward'])} ERG"),
+        compact_kv(
+            "Local realized payout",
+            col(
+                f"{fmt_erg(e['local_payout'])} ERG",
+                BOLD,
+                GREEN if e["local_payout"] > 0 else YELLOW
+            )
+        ),
+        compact_kv(
+            "Local direct DEX net",
+            col(
+                f"{fmt_erg(e['local_dex_net'])} ERG",
+                GREEN if e["local_dex_net"] > 0 else WHITE
+            )
+        ),
+    ]
+
+    if span_days > 0:
+        right.append(
+            compact_kv("Retained history", f"{span_days:.2f} days")
+        )
+
+        if e["lithos_blocks"]:
+            right.append(
+                compact_kv(
+                    "Lithos blocks / day",
+                    f"{e['lithos_blocks'] / span_days:.2f}"
+                )
+            )
+
+        right.append(
+            compact_kv(
+                "Pool top-ups / day",
+                col(
+                    f"{float(e['topup']) / span_days:.3f} ERG/day",
+                    GREEN
+                )
+            )
+        )
+
+    return left, right
+
+
+def render_wide_overview(
+    commitment,
+    workers,
+    nisp_history,
+    opportunity_estimate,
+    adoption,
+    econ,
+    span_days
+):
+    print_columns(
+        "MINER + SHARE SESSION",
+        wide_commitment_and_session(commitment, workers),
+        "NISP + NETWORK ADOPTION",
+        wide_nisp_and_adoption(
+            nisp_history,
+            opportunity_estimate,
+            adoption
+        )
+    )
+
+    left, right = wide_economics_columns(econ, span_days)
+    print_columns(
+        "POOL ECONOMICS",
+        left,
+        "REVENUE + ACTIVITY",
+        right
+    )
+
+    print(
+        col(
+            "  Network/pool figures are retained-history totals; "
+            "not all are personal income.",
+            YELLOW
+        )
+    )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Daily table
+# ─────────────────────────────────────────────────────────────────────────────
+
+def render_daily(buckets):
+    print(
+        "  "
+        + col(f"{'UTC DATE':<11}", BOLD)
+        + col(f"{'CHAIN':>7}", BOLD)
+        + col(f"{'LITHOS':>8}", BOLD)
+        + col(f"{'GENESIS':>11}", BOLD)
+        + col(f"{'TOP-UP':>11}", BOLD)
+        + col(f"{'BOOST':>9}", BOLD)
+        + col(f"{'PRIORITY':>11}", BOLD)
+        + col(f"{'DEX GROSS':>11}", BOLD)
+        + col(f"{'PAYOUT':>11}", BOLD)
+    )
+
+    print("  " + col("─" * 90, DIM))
+
+    if not buckets:
+        print(col("  No daily buckets retained.", YELLOW))
+        return
+
+    for b in buckets:
+        t = b.get("totals") or {}
+
+        chain = num(t, "chain.blocks")
+        lb = num(t, "lithos.blocks")
+
+        genesis = erg(t, "holding.genesisNanoErg")
+        topup = erg(t, "rollup.topUp.valueNanoErg")
+        priority = erg(t, "lithos.priorityFeeNanoErg")
+
+        dex = (
+            erg(t, "batching.lithosdex.grossNanoErg")
+            + erg(t, "batching.ergodex.grossNanoErg")
+        )
+
+        payout = erg(t, "network.payout.rewardNanoErg")
+
+        boost = (
+            topup / genesis * Decimal(100)
+            if genesis else Decimal(0)
+        )
+
+        date = ms_date(b.get("start"))
+
+        if lb > 0:
+            date_s = col(f"{date:<11}", WHITE)
+            lithos_s = col(f"{lb:>8}", CYAN, BOLD)
+        else:
+            date_s = col(f"{date:<11}", DIM)
+            lithos_s = col(f"{lb:>8}", DIM)
+
+        if topup > 0:
+            topup_s = col(f"{fmt_erg(topup):>11}", GREEN)
+            boost_s = col(f"{fmt_pct(boost):>9}", GREEN)
+        else:
+            topup_s = col(f"{'0.000':>11}", DIM)
+            boost_s = col(f"{'-':>9}", DIM)
+
+        payout_color = GREEN if payout > 0 else DIM
+
+        print(
+            "  "
+            + date_s
+            + f"{chain:>7}"
+            + lithos_s
+            + f"{fmt_erg(genesis):>11}"
+            + topup_s
+            + boost_s
+            + f"{fmt_erg(priority):>11}"
+            + f"{fmt_erg(dex):>11}"
+            + col(f"{fmt_erg(payout):>11}", payout_color)
+        )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Main frame
+# ─────────────────────────────────────────────────────────────────────────────
+
+def fetch_buckets(base, days):
+    now = datetime.now(timezone.utc)
+
+    today = datetime(
+        now.year, now.month, now.day,
+        tzinfo=timezone.utc
+    )
+
+    start = today - timedelta(days=max(1, days - 1))
+    end = today + timedelta(days=1)
+
+    params = {
+        "from": int(start.timestamp() * 1000),
+        "until": int(end.timestamp() * 1000),
+        "interval": "day",
+    }
+
+    try:
+        return api_get(
+            base,
+            "/stats/mining/buckets",
+            params=params
+        )
+    except Exception:
+        # Conservative fallback: complete days only.
+        params["until"] = int(today.timestamp() * 1000)
+        return api_get(
+            base,
+            "/stats/mining/buckets",
+            params=params
+        )
+
+
+def render(
+    base,
+    node_base,
+    days,
+    refresh,
+    nisp_state_file,
+    adoption_state_file,
+    adoption_enabled
+):
+    commitment = api_get(base, "/mining/commitment")
+    workers = api_get(base, "/stats/mining/workers")
+
+    try:
+        stats_doc = api_get(base, "/stats")
+    except Exception:
+        # /stats is used only for exact rollup-height correlation. Keep the
+        # dashboard useful if an older client lacks it or it is temporarily busy.
+        stats_doc = {}
+
+    totals_doc = api_get(base, "/stats/mining/totals")
+    bucket_doc = fetch_buckets(base, days)
+
+    try:
+        payment_ledger = fetch_payment_ledger(base)
+    except Exception as exc:
+        payment_ledger = {"error": safe_text(exc)}
+
+    try:
+        difficulty_doc = api_get(base, "/stats/mining/difficulty")
+    except Exception:
+        difficulty_doc = {}
+
+    if adoption_enabled:
+        try:
+            adoption = update_network_adoption(
+                node_base,
+                stats_doc,
+                difficulty_doc,
+                adoption_state_file
+            )
+        except Exception as exc:
+            adoption = {"error": safe_text(exc)}
+    else:
+        adoption = {
+            "error": "disabled with --no-adoption"
+        }
+
+    totals = totals_doc.get("totals") or {}
+    nisp_history = update_nisp_history(
+        nisp_state_file,
+        workers,
+        stats_doc=stats_doc
+    )
+    opportunity_estimate = estimate_missed_reward(
+        nisp_history,
+        totals,
+        commitment
+    )
+    econ = economics(totals)
+
+    from_ts = integer(totals_doc.get("fromTimestamp"))
+    observed = integer(totals_doc.get("observedAt"))
+
+    span_days = 0.0
+    if from_ts and observed and observed > from_ts:
+        span_days = (observed - from_ts) / 86400000.0
+
+    source_height = integer(totals_doc.get("sourceHeight"))
+    target_height = integer(totals_doc.get("targetHeight"))
+
+    print(CLEAR_HOME, end="")
+
+    now_local = datetime.now().astimezone()
+
+    print(
+        col(f" LITHOS MINING + SEQUENCER DASHBOARD v{VERSION} ", BOLD, WHITE, BLUE)
+        + "   "
+        + col(now_local.strftime("%Y-%m-%d %H:%M:%S %Z"), BOLD)
+    )
+
+    print(
+        col(" API ", DIM)
+        + f" {base}"
+        + col("   │   refresh ", DIM)
+        + f"{refresh}s"
+        + col("   │   source height ", DIM)
+        + f"{source_height:,}"
+    )
+
+    income_model = calculate_monthly_income(
+        totals, payment_ledger, span_days
+    )
+
+    if target_height and target_height != source_height:
+        print(
+            col(
+                f" Stats collector lag: {target_height - source_height} block(s)",
+                YELLOW
+            )
+        )
+
+    terminal_columns = shutil.get_terminal_size((150, 40)).columns
+
+    if terminal_columns >= WIDE_LAYOUT_MIN_COLUMNS:
+        render_wide_overview(
+            commitment,
+            workers,
+            nisp_history,
+            opportunity_estimate,
+            adoption,
+            econ,
+            span_days
+        )
+    else:
+        section("MINER STATE")
+        render_commitment(commitment)
+
+        section("CURRENT SHARE SESSION")
+        render_workers(workers, nisp_history, opportunity_estimate)
+
+        section("NETWORK ADOPTION")
+        render_network_adoption(adoption)
+
+        section("POOL / NETWORK ECONOMICS")
+        print(
+            col(
+                "  These figures describe the Lithos network/pool retained history, "
+                "not all of them are your personal income.",
+                YELLOW
+            )
+        )
+        print()
+        render_economics(econ, span_days)
+
+    render_income_projection(
+        income_model, terminal_columns >= WIDE_LAYOUT_MIN_COLUMNS
+    )
+
+    try:
+        price_income, numeric_lines = _LITHOS_PRICING.price_income, _LITHOS_PRICING.numeric_lines
+        lit_market = price_income(sys.modules[__name__], base, income_model, height=source_height)
+        print()
+        print(col("  LIT / ERG / USD MARKET VALUATION (INDICATIVE)", BOLD, CYAN))
+        for lit_line in numeric_lines(lit_market):
+            print(col(lit_line, CYAN if lit_market.get("available") else YELLOW))
+    except Exception as market_exc:
+        print(col("  LIT market price temporarily unavailable: " + type(market_exc).__name__, YELLOW))
+
+    section(f"DAILY HISTORY — LAST {days} UTC DAYS")
+    render_daily(bucket_doc.get("buckets") or [])
+
+    print()
+    print(hr())
+    print(
+        "  "
+        + col("Green", GREEN, BOLD)
+        + " = healthy / revenue   "
+        + col("Yellow", YELLOW, BOLD)
+        + " = pending / caution   "
+        + col("Red", RED, BOLD)
+        + " = problem   "
+        + col("Magenta", MAGENTA, BOLD)
+        + " = candidate revenue not identified as pool DEX"
+    )
+
+    if bucket_doc.get("partial"):
+        print(
+            col(
+                "  Daily range is partial because retained history does not cover the entire requested window.",
+                DIM
+            )
+        )
+
+    print(
+        col(
+            "  © 2026 Arcadian Computers, LLC · MIT License | Ctrl-C exits. Values update in place.",
+            DIM
+        )
+    )
+
+
+def main():
+    global USE_COLOR
+
+    parser = argparse.ArgumentParser(
+        description="Lithos mining/sequencer terminal dashboard"
+    )
+
+    parser.add_argument(
+        "--url",
+        default="http://127.0.0.1:9000",
+        help="Lithos HTTP(S) API base URL"
+    )
+
+    parser.add_argument(
+        "--node-url",
+        default="http://127.0.0.1:9053",
+        help="Ergo node HTTP(S) API base URL used for adoption scanning"
+    )
+
+    parser.add_argument(
+        "--no-adoption",
+        action="store_true",
+        help="Disable Ergo-chain Lithos adoption scanning"
+    )
+
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {VERSION}"
+    )
+
+    parser.add_argument(
+        "--interval",
+        type=int,
+        default=15,
+        help="Refresh interval in seconds (default: 15)"
+    )
+
+    parser.add_argument(
+        "--days",
+        type=int,
+        default=7,
+        help="Daily history window (default: 7)"
+    )
+
+    parser.add_argument(
+        "--state-file",
+        default=None,
+        help="Persistent NISP history file (default: XDG state directory)"
+    )
+
+    parser.add_argument(
+        "--reset-nisp-history",
+        action="store_true",
+        help="Reset persistent NISP lapse history before starting"
+    )
+
+    parser.add_argument(
+        "--adoption-state-file",
+        default=None,
+        help="Persistent network-adoption cache (default: XDG state directory)"
+    )
+
+    parser.add_argument(
+        "--reset-adoption-history",
+        action="store_true",
+        help="Discard cached Ergo block classifications before starting"
+    )
+
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Render once and exit"
+    )
+
+    parser.add_argument(
+        "--no-color",
+        action="store_true",
+        help="Disable ANSI colors"
+    )
+
+    parser.add_argument(
+        "--web", action="store_true",
+        help="Serve the Lithos Dashboard browser interface"
+    )
+    parser.add_argument(
+        "--numeric", action="store_true",
+        help="Keep the original numeric terminal dashboard (default)"
+    )
+    parser.add_argument(
+        "--web-port", type=int, default=8787,
+        help="Localhost port for --web (default: 8787)"
+    )
+    parser.add_argument(
+        "--web-listen", default="127.0.0.1",
+        help="Web bind address (default: 127.0.0.1)"
+    )
+    parser.add_argument(
+        "--web-interval", type=int, default=5,
+        help="Sampling seconds for --web (default: 5)"
+    )
+
+    args = parser.parse_args()
+    if args.web and args.numeric:
+        parser.error("--web and --numeric cannot be combined")
+    if args.web:
+        lithos_web_main = _LITHOS_WEB.main
+        return lithos_web_main([
+            "--url", args.url,
+            "--days", str(args.days),
+            "--port", str(args.web_port),
+            "--listen", args.web_listen,
+            "--interval", str(args.web_interval),
+        ])
+
+
+    USE_COLOR = (
+        not args.no_color
+        and sys.stdout.isatty()
+        and "NO_COLOR" not in os.environ
+    )
+
+    interval = max(1, args.interval)
+    days = max(1, min(args.days, 30))
+    base_url = normalize_base_url(args.url)
+    node_base_url = normalize_base_url(args.node_url)
+    nisp_state_file = args.state_file or default_nisp_state_file()
+    adoption_state_file = (
+        args.adoption_state_file
+        or default_adoption_state_file()
+    )
+
+    if args.reset_nisp_history:
+        try:
+            os.remove(nisp_state_file)
+        except FileNotFoundError:
+            pass
+
+    if args.reset_adoption_history:
+        try:
+            os.remove(adoption_state_file)
+        except FileNotFoundError:
+            pass
+
+    if USE_COLOR:
+        print(HIDE_CURSOR, end="", flush=True)
+
+    try:
+        while True:
+            try:
+                render(
+                    base_url,
+                    node_base_url,
+                    days,
+                    interval,
+                    nisp_state_file,
+                    adoption_state_file,
+                    not args.no_adoption
+                )
+
+            except Exception as exc:
+                print(CLEAR_HOME, end="")
+                print(
+                    col(
+                        " LITHOS DASHBOARD ERROR ",
+                        BOLD,
+                        WHITE,
+                        BG_RED
+                    )
+                )
+                print()
+                print(f"  {type(exc).__name__}: {safe_text(exc)}")
+                print()
+                print(
+                    col(
+                        f"  Retrying in {interval} seconds...",
+                        YELLOW
+                    )
+                )
+
+            if args.once:
+                break
+
+            time.sleep(interval)
+
+    except KeyboardInterrupt:
+        pass
+
+    finally:
+        if USE_COLOR:
+            print(SHOW_CURSOR, end="", flush=True)
+        print()
+
+
+# -----------------------------------------------------------------------------
+# Self-contained market pricing (LithosDex and indicative ERG/USD conversion)
+# -----------------------------------------------------------------------------
+def _lithos_make_pricing():
+    """Conservative LIT/ERG/USD indicative valuation for Lithos miner dashboards.
+
+    No secrets, no transactions: GET /dex/pool and POST /dex/swap/check (a simulation)
+    and optional CoinGecko public ERG/USD price. Never treat a pool spot price as a
+    promised sale price. Unknown token ID, stale markets and non-executable quotes
+    remain unavailable, never zero-valued or fabricated.
+    """
+    import json
+    import time
+    import urllib.request
+    from decimal import Decimal, InvalidOperation
+
+    LIT_MAINNET = 'c1980d829988229516430a47a5eca376060b6ce859616db0936e78ab25cb6de7'
+    NANO = Decimal('1000000000')
+    ERG_USD_URL = 'https://api.coingecko.com/api/v3/simple/price?ids=ergo&vs_currencies=usd&include_last_updated_at=true'
+    _cache = {}
+
+
+    def positive(value):
+        try:
+            x = Decimal(str(value))
+            return x if x.is_finite() and x > 0 else None
+        except (InvalidOperation, ValueError, TypeError):
+            return None
+
+
+    def read_erg_usd(timeout=4):
+        """Only return a genuinely recent public ERG/USD price. No fallback guess."""
+        key = 'erg_usd'
+        cached = _cache.get(key)
+        now = time.time()
+        if cached and now - cached[0] < 300:
+            return cached[1]
+        try:
+            req = urllib.request.Request(ERG_USD_URL, headers={'User-Agent': 'LithosDashboard/0.2', 'Accept': 'application/json'})
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                raw = response.read(32769)
+            if len(raw) > 32768:
+                raise ValueError('market response too large')
+            obj = json.loads(raw.decode('utf-8'))['ergo']
+            price = positive(obj.get('usd'))
+            updated = int(obj.get('last_updated_at', 0))
+            if price is None or updated <= 0 or now - updated > 900 or updated > now + 120:
+                raise ValueError('ERG/USD quote missing or stale')
+            result = {'price': price, 'asOf': updated, 'source': 'CoinGecko (ERG/USD)'}
+        except (Exception,):
+            result = None
+        # Back off from failed lookups for 60 seconds, rather than hammering the API.
+        _cache[key] = (now - (240 if result is None else 0), result)
+        return result
+
+
+    def quote_swap(base, amount_raw, timeout=5):
+        """Simulate selling LIT for ERG; Lithos /dex/swap/check sends no transaction."""
+        key = ('swap', base, str(amount_raw))
+        cached = _cache.get(key)
+        now = time.time()
+        if cached and now - cached[0] < 30:
+            return cached[1]
+        url = base.rstrip('/') + '/dex/swap/check'
+        request = urllib.request.Request(url, data=json.dumps({'amountIn': str(amount_raw), 'ergIn': False}).encode('utf-8'),
+            headers={'Content-Type': 'application/json', 'Accept': 'application/json'}, method='POST')
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read(65537)
+        if len(raw) > 65536:
+            raise ValueError('quote response too large')
+        response = json.loads(raw.decode('utf-8'))
+        _cache[key] = (now, response)
+        return response
+
+
+    def evaluate_pool(pool, lit_month, chain_height=None):
+        """Pure arithmetic; require the exact mainnet LIT and positive liquidity."""
+        if not isinstance(pool, dict):
+            return {'available': False, 'reason': 'LithosDex pool unavailable'}
+        if not pool.get('tokenY'):
+            return {'available': False, 'reason': 'LithosDex pool unavailable'}
+        if str(pool.get('tokenY')).lower() != LIT_MAINNET:
+            return {'available': False, 'reason': 'Pool token ID is not mainnet LIT'}
+        decimals = pool.get('tokenDecimals')
+        if decimals != 9:
+            return {'available': False, 'reason': 'LIT decimals are unverified'}
+        x_raw = positive(pool.get('reservesX'))
+        y_raw = positive(pool.get('reservesY'))
+        if not x_raw or not y_raw:
+            return {'available': False, 'reason': 'Pool has no usable ERG/LIT reserves'}
+        pool_height = int(pool.get('syncHeight') or 0)
+        if pool_height <= 0 or (chain_height and abs(int(chain_height) - pool_height) > 20):
+            return {'available': False, 'reason': 'LithosDex pool chain height is stale or unknown'}
+        lit_reserve = y_raw / NANO
+        erg_reserve = x_raw / NANO
+        spot = erg_reserve / lit_reserve
+        lit = positive(lit_month)
+        result = {'available': True, 'source': 'LithosDex /dex/pool', 'poolHeight': pool_height,
+            'poolBoxId': pool.get('utxoId'), 'litTokenId': LIT_MAINNET,
+            'litReserve': lit_reserve, 'ergReserve': erg_reserve, 'ergPerLitSpot': spot,
+            'litMonth': lit, 'spotErgMonth': (spot * lit if lit else None),
+            'quotedErgMonth': None, 'quoteExecutable': False, 'priceImpact': None,
+            'valuation': 'indicative spot; not realizable proceeds until a swap quote succeeds'}
+        return result
+
+
+    def price_income(core, base, income, height=None, pool=None, include_usd=True, include_quote=True):
+        """Return a market valuation dictionary; never modify original income totals.
+
+        Quote is a simulated full monthly LIT sale so its price impact is included.
+        Historical payouts are converted at current indicative spot only and kept separate.
+        """
+        lit = (income or {}).get('litMonth') if isinstance(income, dict) else None
+        try:
+            pool = pool if pool is not None else core.api_get(base, '/dex/pool', timeout=5)
+            output = evaluate_pool(pool, lit, height)
+        except Exception as exc:
+            output = {'available': False, 'reason': f'LithosDex unavailable: {type(exc).__name__}'}
+        if not output.get('available'):
+            return output
+        spot = output['ergPerLitSpot']
+        confirmed = positive((income or {}).get('confirmedLit'))
+        output['confirmedLitSpotErg'] = confirmed * spot if confirmed else None
+        if include_quote and output['litMonth'] is not None:
+            try:
+                raw = int(output['litMonth'] * NANO)
+                if raw > 0 and raw <= 2**63 - 1:
+                    q = quote_swap(base, raw)
+                    if q.get('ergIn') is False and q.get('isExecutable') is True and str(q.get('amountIn')) == str(raw):
+                        amount_out = positive(q.get('amountOut'))
+                        if amount_out:
+                            output['quotedErgMonth'] = amount_out / NANO
+                            output['quoteExecutable'] = True
+                            output['priceImpact'] = q.get('priceImpact')
+                            output['valuation'] = 'simulated LIT→ERG sale; reflects current pool curve/fees, not future prices or settlement'
+            except Exception:
+                pass
+        if include_usd:
+            usd = read_erg_usd()
+            if usd is not None:
+                output['ergUsd'] = usd['price']
+                output['usdAsOf'] = usd['asOf']
+                output['usdSource'] = usd['source']
+                output['litUsdSpot'] = output['ergPerLitSpot'] * usd['price']
+                # Only use the simulated sale return for the combined total when executable.
+                if output['quoteExecutable']:
+                    output['litUsdMonthQuoted'] = output['quotedErgMonth'] * usd['price']
+                    erg_scenario = (income or {}).get('baselineErgMonth')
+                    if erg_scenario is not None:
+                        output['combinedTypicalUsdMonth'] = (Decimal(str(erg_scenario)) + output['quotedErgMonth']) * usd['price']
+        return output
+
+
+    def numeric_lines(market):
+        """Text panel for the original numeric layout."""
+        if not market.get('available'):
+            return ['  LIT exchange value      unavailable (' + str(market.get('reason', 'unknown')) + ')',
+                    '  Existing LIT quantity estimates are preserved; no USD value assumed.']
+        lines = ['  LIT/ERG pool spot        ' + f"{market['ergPerLitSpot']:.9f} ERG/LIT",
+            '  Available liquidity     ' + f"{market['ergReserve']:,.3f} ERG / {market['litReserve']:,.1f} LIT",
+            '  LIT / 30d spot value    ' + (f"~{market['spotErgMonth']:.6f} ERG" if market.get('spotErgMonth') is not None else 'insufficient data')]
+        if market.get('confirmedLitSpotErg') is not None:
+            lines.append('  Confirmed LIT at spot    ' + f"~{market['confirmedLitSpotErg']:.6f} ERG (not realized)")
+        if market.get('quoteExecutable'):
+            lines.append('  LIT / 30d sale quote    ' + f"~{market['quotedErgMonth']:.6f} ERG (fee/impact adjusted)")
+        else:
+            lines.append('  LIT sale quote          unavailable; spot is NOT guaranteed realizable')
+        if market.get('ergUsd'):
+            lines.append('  ERG/USD market          ' + f"${market['ergUsd']:.4f}")
+            if market.get('litUsdMonthQuoted') is not None:
+                lines.append('  LIT / 30d USD quote     ' + f"~${market['litUsdMonthQuoted']:.2f}")
+            if market.get('combinedTypicalUsdMonth') is not None:
+                lines.append('  ERG + LIT / 30d USD    ' + f"~${market['combinedTypicalUsdMonth']:.2f} (conditional)")
+        else:
+            lines.append('  USD conversion          unavailable (no fresh ERG/USD feed)')
+        lines.append('  Indicative values only; pool execution, spreads, fees, liquidity and prices change.')
+        return lines
+
+    from types import SimpleNamespace
+    return SimpleNamespace(price_income=price_income, numeric_lines=numeric_lines)
+
+_LITHOS_PRICING = _lithos_make_pricing()
+
+# -----------------------------------------------------------------------------
+# Embedded browser UI and read-only live web service (no sidecar files)
+# -----------------------------------------------------------------------------
+LITHOS_WEB_HTML_BYTES = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><title>Lithos Dashboard</title>
+<style>
+:root{--bg:#15151c;--side:#1b1b24;--panel:#22222e;--panel2:#292937;--edge:#363645;--text:#f1f1fa;--muted:#9193a9;--dim:#696c83;--cyan:#4db7f2;--blue:#6f84ff;--green:#53e4aa;--orange:#ff9871;--pink:#e880c9;--yellow:#ffd175;--red:#ff687d;--shadow:0 13px 40px #0002}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:var(--bg);font:14px/1.48 system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--text);font-variant-numeric:tabular-nums}button{font:inherit;cursor:pointer}a{color:inherit;text-decoration:none}a:hover{color:var(--cyan)}.shell{display:grid;grid-template-columns:218px minmax(0,1fr);min-height:100vh;max-width:2000px;margin:auto}.sidebar{position:sticky;top:0;height:100vh;padding:27px 14px;background:#1b1b23;border-right:1px solid #ffffff0b;display:flex;flex-direction:column;gap:20px}.brand{display:flex;align-items:center;gap:13px;padding:6px 14px 23px;border-bottom:1px solid var(--edge)}.brand-mark{display:grid;place-items:center;font-size:25px;font-weight:900;letter-spacing:-3px;width:37px;height:37px;border:2px solid var(--cyan);border-radius:11px;color:var(--orange);box-shadow:0 0 21px #55aaff16}.brand-name{font-size:14px;letter-spacing:.08em;font-weight:800}.brand-sub{color:var(--muted);font-size:10px;letter-spacing:.2em}.nav{display:grid;gap:6px}.nav a{display:flex;align-items:center;gap:12px;border-radius:10px;padding:11px 14px;color:#999cb1;font-weight:550}.nav a:hover,.nav a.active{background:#30303e;color:#fff}.nav a.active{border-left:3px solid var(--cyan)}.nav-icon{width:22px;text-align:center;color:var(--cyan);font-size:17px}.side-foot{margin-top:auto;padding:13px 15px;border-top:1px solid var(--edge);color:var(--muted);font-size:11px}.online{width:8px;height:8px;border-radius:50%;display:inline-block;background:var(--green);margin-right:5px;box-shadow:0 0 13px #53e4aa88}.online.off{background:var(--red);box-shadow:0 0 8px #ff687d55}.main{padding:22px 28px 32px;min-width:0}.topbar{border-radius:18px;background:var(--panel);height:60px;display:flex;align-items:center;justify-content:space-between;padding:0 24px;margin-bottom:29px;box-shadow:var(--shadow)}.crumb{color:var(--muted);font-size:12px}.crumb strong{color:var(--text);font-size:14px;margin-left:6px}.topright{display:flex;align-items:center;gap:20px;color:var(--muted);font-size:12px}.tiny-btn{padding:7px 13px;border:1px solid var(--edge);background:#ffffff05;color:var(--text);border-radius:9px}.tiny-btn:hover{background:#ffffff12}.hero{display:flex;justify-content:space-between;align-items:flex-end;margin-bottom:20px;gap:10px}.hero h1{font-size:30px;font-weight:700;letter-spacing:-.04em;margin:0}.hero p{color:var(--muted);margin:3px 0 0;font-size:13px}.hero-flag{color:var(--cyan);letter-spacing:.13em;font-size:10px;font-weight:800;padding-bottom:5px}.dashboard{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:16px}.card{background:var(--panel);border:1px solid #ffffff06;border-radius:18px;padding:19px 21px;min-width:0;box-shadow:var(--shadow);position:relative;overflow:hidden}.card::before{content:"";height:1px;position:absolute;left:22px;right:22px;top:0;background:linear-gradient(90deg,#ffffff0c,#ffffff00)}.span3{grid-column:span 3}.span4{grid-column:span 4}.span5{grid-column:span 5}.span6{grid-column:span 6}.span7{grid-column:span 7}.span8{grid-column:span 8}.span12{grid-column:span 12}.card-title{font-size:12px;color:var(--orange);font-weight:650;letter-spacing:.015em;margin-bottom:14px}.card-title .aside{float:right;color:var(--dim);font-size:11px;font-weight:400}.big{font-size:34px;font-weight:700;letter-spacing:-.05em;line-height:1.12;white-space:nowrap}.big .unit{font-size:15px;letter-spacing:0;color:var(--muted);font-weight:500}.small-line{color:var(--muted);font-size:12px;margin-top:9px}.green{color:var(--green)}.blue{color:var(--cyan)}.yellow{color:var(--yellow)}.red{color:var(--red)}.purple{color:var(--blue)}.pinky{color:var(--pink)}.bar{height:7px;background:#ffffff15;border-radius:20px;margin-top:18px;overflow:hidden}.barfill{height:100%;background:linear-gradient(90deg,var(--cyan),var(--green));border-radius:20px;transition:width .8s ease}.sweep{width:10px;height:10px;display:inline-block;background:var(--green);border-radius:50%;box-shadow:0 0 0 0 #53e4aa66;animation:pulse 2.3s infinite;margin-right:4px}.pulse-amber{background:var(--yellow);animation:none}.headline{display:flex;justify-content:space-between;align-items:center;margin:4px 0 14px}.headline h2{margin:0;font-size:15px;font-weight:650}.eyebrow{font-size:10px;color:var(--muted);letter-spacing:.13em;text-transform:uppercase}.livechip{display:inline-flex;align-items:center;border-radius:8px;padding:5px 9px;background:#53e4aa17;color:var(--green);font-size:11px;font-weight:800;letter-spacing:.08em}.livechip.stale{background:#ff687d15;color:var(--red)}.chartbox{height:150px;position:relative;margin-top:5px}.chartbox.small{height:68px;margin-top:16px}.chartbox svg{width:100%;height:100%;display:block;overflow:visible}.chartbox .grid{stroke:#ffffff12;stroke-width:1;stroke-dasharray:3 7}.chart-sub{display:flex;justify-content:space-between;color:var(--dim);font-size:10px;margin-top:7px}.rowmetrics{display:grid;grid-template-columns:repeat(3,1fr);gap:15px;margin-top:13px}.rowmetrics .val{font-size:17px;font-weight:700}.rowmetrics .key{font-size:11px;color:var(--muted)}.split{display:flex;justify-content:space-between;align-items:baseline;gap:10px;margin:8px 0}.split .key{font-size:12px;color:var(--muted)}.split .val{font-size:13px;font-weight:600}.huge-state{font-size:27px;font-weight:740;letter-spacing:-.03em}.badge{border-radius:6px;background:#52e4aa1e;color:var(--green);display:inline-flex;padding:3px 8px;font-size:10px;letter-spacing:.07em;font-weight:800;vertical-align:middle}.badge.warn{background:#ffd17519;color:var(--yellow)}.badge.bad{background:#ff687d17;color:var(--red)}.progress{display:grid;grid-template-columns:1fr auto;gap:8px;align-items:center;margin-top:14px}.progress .track{height:10px;border-radius:100px;background:#ffffff13;overflow:hidden}.progress .track>div{height:100%;width:0;background:linear-gradient(90deg,#637aff,#55dfb2);transition:width 1s ease}.progress span{color:var(--muted);font-size:11px}.nisp-plot{margin-top:14px;display:flex;align-items:end;gap:2px;height:37px;width:100%;overflow:hidden}.nisp-plot>i{display:block;flex:1;max-width:8px;height:23px;border-radius:2px;background:#50dbaa77}.nisp-plot>i.miss{height:11px;background:#ff6d7f88}.nisp-plot>i:last-child{animation:grow .5s}.dots{display:flex;align-items:center;gap:9px;margin-top:17px;flex-wrap:wrap}.miner-dot{height:18px;width:18px;border-radius:50%;background:var(--cyan);box-shadow:inset -4px -4px 5px #15151c77,0 0 15px #4db7f222;animation:breathe 3s ease-in-out infinite}.miner-dot:nth-child(2){animation-delay:.4s}.miner-dot:nth-child(3){animation-delay:.8s}.miner-dot:nth-child(4){animation-delay:1.2s}.dot-legend{font-size:11px;color:var(--muted);margin-left:6px}.donut-wrap{display:flex;align-items:center;justify-content:space-between;gap:18px}.donut{width:125px;height:125px;flex:none}.donut circle{fill:none;stroke-width:10}.donut-bg{stroke:#ffffff15}.donut-fg{stroke:var(--cyan);transition:stroke-dasharray 1s}.donut-sub{color:var(--muted);font-size:11px}.metric-list{flex:1}.metric-list .split{margin:10px 0}.stat-muted{color:var(--muted);font-size:11px}.hist{display:flex;align-items:flex-end;height:112px;gap:6px;border-bottom:1px solid #ffffff22;padding:5px 4px 0}.hist-item{flex:1;min-width:0;display:flex;flex-direction:column;justify-content:flex-end;height:100%;gap:2px}.hist-bar{width:100%;border-radius:5px 5px 0 0;background:linear-gradient(0deg,#637cf055,#69b6f9);min-height:2px;transition:height .6s ease}.hist-bar.zero{background:#ffffff15}.hist-labels{display:flex;justify-content:space-between;margin-top:7px;font-size:10px;color:var(--dim);gap:6px}.status-feed{display:flex;flex-direction:column;gap:9px}.feed-row{padding:9px 10px;border-radius:9px;background:#ffffff06;color:var(--muted);font-size:12px;display:flex;gap:10px;align-items:flex-start}.feed-dot{flex:none;width:7px;height:7px;margin-top:6px;border-radius:100%;background:var(--yellow)}.feed-dot.good{background:var(--green)}.feed-dot.bad{background:var(--red)}.table-wrap{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:12px;white-space:nowrap}th{text-transform:uppercase;font-size:10px;letter-spacing:.075em;color:var(--muted);font-weight:600;text-align:right;border-bottom:1px solid var(--edge);padding:10px 7px}th:first-child,td:first-child{text-align:left}td{text-align:right;border-bottom:1px solid #ffffff0b;padding:10px 7px}tr:last-child td{border:0}td.highlight{color:var(--green)}.fine{color:var(--muted);font-size:11px}.bottom{display:flex;justify-content:space-between;margin-top:18px;color:var(--dim);font-size:11px}.error-banner{background:#ff687d20;border:1px solid #ff687d55;border-radius:12px;color:var(--red);padding:12px 15px;margin-bottom:20px}.hidden{display:none!important}.number-view .dashboard{display:block}.number-view .card{display:none}.number-view .card.numeric-table{display:block;margin-bottom:16px}.number-view .card.numeric-table:last-child{display:block}.numeric-table{display:none}.viewbtn.active{border-color:var(--cyan);color:var(--cyan)}.demo-banner{background:#ffd17522;border-radius:7px;color:var(--yellow);padding:5px 9px;font-weight:700;font-size:11px}.spacer{flex:1}@keyframes pulse{60%{box-shadow:0 0 0 9px #53e4aa00}100%{box-shadow:0 0 0 0 #53e4aa00}}@keyframes breathe{50%{opacity:.65;transform:translateY(-2px)}}@keyframes grow{from{opacity:.2;transform:scaleY(.2)}to{opacity:1;transform:scaleY(1)}}
+@media(min-width:1450px){.main{padding:22px 38px 42px}}@media(max-width:1120px){.span3{grid-column:span 6}.span4{grid-column:span 6}.span5,.span7{grid-column:span 6}.span8{grid-column:span 12}}@media(max-width:770px){.shell{display:block}.sidebar{height:auto;position:relative;padding:8px 12px;gap:8px}.brand{padding:4px 6px}.nav{display:flex;overflow:auto}.nav a{flex:none;padding:8px 10px;font-size:12px}.side-foot{display:none}.main{padding:13px}.hero h1{font-size:25px}.hero-flag{display:none}.topbar{padding:0 13px;margin-bottom:18px}.topright{gap:7px}.span3,.span4,.span5,.span6,.span7,.span8{grid-column:span 12}.dashboard{gap:11px}.card{padding:17px}.brand-sub{display:none}}@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}html{scroll-behavior:auto}}
+.author-credit{margin-top:15px;font-size:11px;line-height:1.7;color:var(--muted)}
+.author-credit a,.bottom a{color:var(--accent,#5ab9f7);text-decoration:none}
+.author-credit a:hover,.bottom a:hover{text-decoration:underline}
+</style></head><body>
+<div class="shell" id="root"><aside class="sidebar"><div class="brand"><div class="brand-mark">L</div><div><div class="brand-name">LITHOS</div><div class="brand-sub"><span class="blue">DASHBOARD</span></div></div></div><nav class="nav"><a class="active" href="#overview"><span class="nav-icon">◫</span>Overview</a><a href="#mining"><span class="nav-icon">◈</span>Mining</a><a href="#nisp"><span class="nav-icon">◉</span>NISP</a><a href="#economics"><span class="nav-icon">▥</span>Economics</a><a href="#history"><span class="nav-icon">▤</span>History</a></nav><div class="side-foot"><div><span class="online" id="side-dot"></span><span id="side-state">Waiting for node</span></div><div style="margin-top:6px">LAN-capable • Read-only browser API</div><div class="author-credit">© 2026 <a href="https://github.com/arcadiancomp" target="_blank" rel="noopener noreferrer">Arcadian Computers, LLC</a><br><a href="https://github.com/arcadiancomp/lithos_dashboard/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a></div></div></aside>
+<main class="main" id="overview"><div class="topbar"><div class="crumb">LITHOS <strong>Network overview</strong></div><div class="topright"><span id="demo" class="demo-banner hidden">DEMO DATA</span><span id="synced">Connecting…</span><button class="tiny-btn viewbtn active" id="visualBtn" title="Graphical view">Visual</button><button class="tiny-btn viewbtn" id="numericBtn" title="Numeric-only view">Numbers</button></div></div>
+<div class="hero"><div><h1>Mining overview</h1><p>Live mining, NISP qualification, and on-chain pool economics.</p></div><div class="hero-flag"><span class="sweep" id="pulse"></span> <span id="clock">UPDATING</span></div></div><div id="error" class="error-banner hidden"></div>
+<div class="dashboard" id="dash">
+<section class="card span4" id="mining"><div class="card-title">Ergo chain height <span class="aside" id="job-status">Job syncing</span></div><div class="big" id="height">—</div><div class="small-line"><span id="miner-state" class="badge">WAITING</span> <span id="commitment-note">Commitment —</span></div><div class="dots"><i class="miner-dot"></i><i class="miner-dot"></i><i class="miner-dot"></i><i class="miner-dot"></i><span class="dot-legend" id="miners">— Stratum connections</span></div></section>
+<section class="card span4"><div class="card-title">Mining hashrate <span class="aside">Session average</span></div><div class="big"><span id="hashrate">—</span><span class="unit"> MH/s</span></div><div class="chartbox small" id="hashplot"></div><div class="small-line" id="hashage">Collecting live samples…</div></section>
+<section class="card span4"><div class="card-title">Super shares / hour <span class="aside">Rolling session rate</span></div><div class="big blue" id="share-rate">—</div><div class="chartbox small" id="shareplot"></div><div class="small-line"><span id="accepted">—</span> accepted <span style="color:var(--dim)">·</span> <span id="rejected">—</span> rejected</div></section>
+<section class="card span7" id="nisp"><div class="headline"><h2>NISP reliability</h2><span class="livechip" id="nisp-chip">WAITING</span></div><div style="display:flex;justify-content:space-between;align-items:end;gap:14px"><div><div class="card-title">Current qualifying super shares</div><div class="huge-state"><span id="nisp-count">—</span><span style="font-size:18px;color:var(--muted)"> / <span id="nisp-required">10</span></span></div></div><div style="text-align:right"><div class="card-title">Observed availability</div><div class="big" id="nisp-availability" style="font-size:27px">—</div></div></div><div class="progress"><div class="track"><div id="nisp-progress"></div></div><span id="nisp-coverage">—</span></div><div class="nisp-plot" id="nisp-plot" title="Observed NISP eligibility per Ergo block"></div><div class="chart-sub"><span>Older observed heights</span><span id="nisp-notes">Newest →</span></div></section>
+<section class="card span5"><div class="headline"><h2>Collateral market</h2><span class="livechip">ON-CHAIN</span></div><div class="donut-wrap"><svg class="donut" viewBox="0 0 130 130" aria-label="Active collateral capacity"><circle cx="65" cy="65" r="48" class="donut-bg"/><circle cx="65" cy="65" r="48" class="donut-fg" stroke-dasharray="0 302" transform="rotate(-90 65 65)" id="collateral-ring"/><text x="65" y="59" fill="white" font-size="24" text-anchor="middle" font-weight="700" id="collateral-mid">—</text><text x="65" y="77" fill="#9193a9" font-size="10" text-anchor="middle">ACTIVE</text></svg><div class="metric-list"><div class="split"><span class="key">Available slots</span><span class="val"><span id="slots">—</span></span></div><div class="split"><span class="key">Queued positions</span><span class="val blue" id="queue">—</span></div><div class="split"><span class="key">Pool status</span><span class="badge" id="pool-status">—</span></div></div></div><div class="stat-muted" style="margin-top:9px">Lenders fund collateral; miners discover blocks.</div></section>
+<section class="card span8" id="economics"><div class="headline"><h2>Lithos block production</h2><div class="eyebrow">Confirmed daily genesis</div></div><div class="rowmetrics"><div><div class="val" id="block-count">—</div><div class="key">Historical Lithos blocks</div></div><div><div class="val green" id="pool-topup">—</div><div class="key">Candidate top-up ERG</div></div><div><div class="val" id="last-block">—</div><div class="key">Last detected at height</div></div></div><div class="hist" id="block-bars"></div><div class="hist-labels" id="block-labels"></div></section>
+<section class="card span4"><div class="headline"><h2>Mining income</h2><span class="eyebrow">30-day modeled</span></div><div class="card-title">Typical ERG / 30d</div><div class="big green"><span id="income-typical">—</span><span class="unit"> ERG</span></div><div class="split"><span class="key">All-claims scenario</span><span class="val" id="income-all">—</span></div><div class="split"><span class="key">LIT estimate</span><span class="val" id="income-lit">—</span></div><div class="split"><span class="key">Model confidence</span><span class="badge warn" id="confidence">—</span></div><div class="fine" style="margin-top:16px">Conditional gross estimates; LIT market value shown separately. Prices are not promised proceeds.</div></section>
+<section class="card span4"><div class="card-title">Confirmed personal rewards</div><div class="big"><span id="personal-erg">—</span><span class="unit"> ERG</span></div><div class="small-line"><span id="personal-lit">—</span> LIT paid out</div><div class="split" style="margin-top:19px"><span class="key">Confirmed payouts</span><span class="val" id="payout-count">—</span></div><div class="split"><span class="key">Pending ERG</span><span class="val yellow" id="pending">—</span></div></section>
+<section class="card span4"><div class="headline"><h2>LIT market valuation</h2><span class="eyebrow">Live pool · indicative</span></div><div class="split"><span class="key">LIT/ERG marginal spot</span><span class="val blue" id="lit-erg-rate">—</span></div><div class="split"><span class="key">LIT / 30d at spot</span><span class="val" id="lit-spot-month">—</span></div><div class="split"><span class="key">Confirmed LIT at spot</span><span class="val" id="lit-confirmed-spot">—</span></div><div class="split"><span class="key">LIT / 30d sale quote</span><span class="val green" id="lit-sale-quote">—</span></div><div class="split"><span class="key">LIT / 30d USD quote</span><span class="val blue" id="lit-usd-month">—</span></div><div class="split"><span class="key">ERG + LIT / 30d USD</span><span class="val" id="income-combined-usd">—</span></div><div class="fine" id="lit-valuation-note" style="margin-top:14px">Waiting for verified LIT pool reserves. Indicative only.</div></section>
+<section class="card span4"><div class="card-title">Pool & network accounting</div><div class="split"><span class="key">Initial holding</span><span class="val" id="initial">—</span></div><div class="split"><span class="key">Top-up boost</span><span class="val green" id="boost">—</span></div><div class="split"><span class="key">Network payout</span><span class="val" id="network-payout">—</span></div><div class="split"><span class="key">DEX into pool</span><span class="val" id="pool-dex">—</span></div><div class="split"><span class="key">Local direct DEX net</span><span class="val" id="direct-dex">—</span></div><div class="fine" style="margin-top:11px">Pool figures ≠ your personal earnings.</div></section>
+<section class="card span4"><div class="headline"><h2>Activity & notices</h2><span class="eyebrow">Automated checks</span></div><div id="alerts" class="status-feed"><div class="feed-row">Waiting for first node sample…</div></div></section>
+<section class="card span12" id="history"><div class="headline"><h2>Daily history</h2><span class="eyebrow">UTC • observed chain data</span></div><div class="table-wrap"><table><thead><tr><th>Date</th><th>Ergo blocks</th><th>Lithos</th><th>Genesis ERG</th><th>Top-up ERG</th><th>Payout ERG</th></tr></thead><tbody id="daily-rows"><tr><td colspan="6">Collecting history…</td></tr></tbody></table></div></section>
+<section class="card span12 numeric-table" id="numeric-card"><div class="headline"><h2>Numeric-only metrics</h2><span class="eyebrow">Direct API fields</span></div><div class="table-wrap"><table><tbody id="numeric-rows"></tbody></table></div></section>
+</div><div class="bottom"><span>Developed by <a href="https://github.com/arcadiancomp" target="_blank" rel="noopener noreferrer">Arcadian Computers, LLC</a> · <a href="https://github.com/arcadiancomp/lithos_dashboard/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a></span><span id="version">Lithos Dashboard</span></div></main></div>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);let lastSnapshot=null;let failureCount=0;
+const esc=s=>String(s??'—').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const num=(v,d=0)=>typeof v==='number'&&Number.isFinite(v)?v.toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d}):'—';
+const dataNum=(o,key)=>o&&typeof o[key]==='number'?o[key]:null;
+const value=(id,v)=>$(id).textContent=v;
+function graph(svgHost,points,color,minFixed){
+ const host=$(svgHost);if(!host)return;const dat=points.filter(x=>typeof x==='number'&&Number.isFinite(x));
+ if(!dat.length){host.innerHTML='<span class="stat-muted">Graph begins collecting after first live samples</span>';return}
+ const width=600,height=150,left=2,right=597,top=10,bottom=137;
+ let lo=minFixed??Math.min(...dat),hi=Math.max(...dat),pad=Math.max(.03*(hi-lo),Math.abs(hi)*.03,.1);hi+=pad;if(minFixed==null)lo-=pad;
+ if(hi<=lo)hi=lo+1;
+ const path=dat.map((v,i)=>`${i===0?'M':'L'} ${(left+i/(Math.max(1,dat.length-1))*(right-left)).toFixed(2)} ${(bottom-(v-lo)/(hi-lo)*(bottom-top)).toFixed(2)}`).join(' ');
+ const area=`${path} L ${right} ${bottom} L ${left} ${bottom} Z`;
+ const safeColor=color==='green'?'#53e4aa':'#4db7f2';const endX=dat.length===1?left:right;
+ host.innerHTML=`<svg viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" role="img" aria-label="Live time-series chart"><defs><linearGradient id="grad-${svgHost}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${safeColor}" stop-opacity=".26"/><stop offset="1" stop-color="${safeColor}" stop-opacity="0"/></linearGradient></defs><path d="M0 45 H600 M0 90 H600 M0 137 H600" class="grid"/><path d="${area}" fill="url(#grad-${svgHost})"/><path d="${path}" stroke="${safeColor}" stroke-width="3.5" fill="none" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/><circle cx="${endX}" cy="${(bottom-(dat.at(-1)-lo)/(hi-lo)*(bottom-top)).toFixed(2)}" r="4" fill="${safeColor}"/></svg>`;
+}
+function showNumbers(on){document.body.classList.toggle('number-view',on);$('numericBtn').classList.toggle('active',on);$('visualBtn').classList.toggle('active',!on);if(on)location.hash='overview';}
+$('numericBtn').addEventListener('click',()=>showNumbers(true));$('visualBtn').addEventListener('click',()=>showNumbers(false));
+function update(s){lastSnapshot=s;value('clock',new Date(s.observedAt||Date.now()).toLocaleTimeString());$('demo').classList.toggle('hidden',!s.demo);
+ const m=s.mining||{},n=s.nisp||{},p=s.pool||{},c=s.collateral||{},i=s.income||{},samples=s.samples||[],b=s.buckets||[];
+ const market=s.market||{};
+ value('height',num(m.height));value('hashrate',num(m.hashrateMH,1));value('share-rate',num(m.sharesHour,2));value('accepted',num(m.accepted));value('rejected',num(m.rejected));
+ value('job-status',`job ${num(m.jobHeight)} · ${m.jobMode||'—'}`);
+ value('miner-state',(m.state||'—').toUpperCase());$('miner-state').className='badge '+(m.state==='active'?'':'warn');
+ value('commitment-note',`In force ${m.commitment||'—'} · change at ${num(m.changeHeight)}`);value('miners',`${num(m.connections)} connected Stratum miners`); document.querySelectorAll('.miner-dot').forEach((el,j)=>{el.style.opacity=j<(m.connections||0)?'1':'.12';});
+ graph('hashplot',samples.map(x=>x.hashrateMH),'green');graph('shareplot',samples.map(x=>x.sharesHour),'blue');
+ value('hashage',`${samples.length} live sample${samples.length===1?'':'s'} · updates every few seconds`);
+ value('nisp-count',num(n.count));value('nisp-required',num(n.required));value('nisp-availability',n.availability==null?'—':num(n.availability,2)+'%');
+ value('nisp-coverage',n.coverage==null?'Coverage unknown':`${num(n.coverage)} blocks`);
+ const pct=Math.min(100,Math.max(0,100*(n.count||0)/Math.max(1,n.required||10)));$('nisp-progress').style.width=pct+'%';
+ const chip=$('nisp-chip');chip.textContent=n.held?'NISP HELD':'NOT HELD';chip.className='livechip'+(n.held?'':' stale');
+ value('nisp-notes',`${num(n.lapses)} lapses · ${num(n.longestLapse)} longest`);
+ $('nisp-plot').innerHTML=(n.heightSeries||[]).map((x)=>`<i class="${x[1]?'':'miss'}" title="Height ${esc(x[0])}: ${x[1]?'eligible':'unheld'}"></i>`).join('')||'<span class="stat-muted">Collecting NISP history</span>';
+ const active=Number(c.active||0),cap=Number(c.capacity||0);value('collateral-mid',c.active==null?'—':num(c.active));
+ $('collateral-ring').setAttribute('stroke-dasharray',`${cap?301.59*active/cap:0} 301.59`);value('slots',`${num(c.active)} / ${num(c.capacity)}`);value('queue',num(c.queued));
+ value('pool-status',cap&&active===cap?'FULL':'AVAILABLE');value('block-count',num(p.blocks));value('pool-topup',num(p.topup,3));value('last-block',p.lastRecognizedBlock?num(p.lastRecognizedBlock):'—');
+ value('income-typical',num(i.baselineErgMonth,2));value('income-all',i.allClaimsErgMonth==null?'Insufficient data':`${num(i.allClaimsErgMonth,2)} ERG`);
+ value('income-lit',i.litMonth==null?'Insufficient data':`${num(i.litMonth,1)} LIT`);value('confidence',i.confidence||'—');
+ value('lit-erg-rate',market.available?`${num(market.ergPerLitSpot,9)} ERG/LIT`:'Unavailable');
+ value('lit-spot-month',market.available&&market.spotErgMonth!=null?`~${num(market.spotErgMonth,5)} ERG`:'—');
+ value('lit-confirmed-spot',market.available&&market.confirmedLitSpotErg!=null?`~${num(market.confirmedLitSpotErg,5)} ERG`:'—');
+ value('lit-sale-quote',market.quoteExecutable&&market.quotedErgMonth!=null?`~${num(market.quotedErgMonth,5)} ERG`:'No verified sale quote');
+ value('lit-usd-month',market.quoteExecutable&&market.litUsdMonthQuoted!=null?`~$${num(market.litUsdMonthQuoted,2)}`:'—');
+ value('income-combined-usd',market.quoteExecutable&&market.combinedTypicalUsdMonth!=null?`~$${num(market.combinedTypicalUsdMonth,2)}`:'—');
+ value('lit-valuation-note',market.available?(market.quoteExecutable?(market.ergUsd!=null?`Simulated LIT→ERG quote with fees/impact; ERG/USD $${num(market.ergUsd,4)} (CoinGecko). Projections are conditional, not guaranteed.`:'Verified LIT sale simulation; fresh ERG/USD unavailable.'): 'Spot value only, NOT an executable sale quote.'): 'Price unavailable: '+(market.reason||'no verified LIT/ERG liquidity')+'. LIT rewards are not assumed worthless.');
+ value('personal-erg',num(i.confirmedErg,4));value('personal-lit',num(i.confirmedLit,3));value('payout-count',num(i.confirmedCount));value('pending',`${num(i.pendingErg,4)} ERG`);
+ value('initial',`${num(p.initial,3)} ERG`);value('boost',`${num(p.boost,1)}%`);value('network-payout',`${num(p.networkPayout,3)} ERG`);value('pool-dex',`${num(p.poolDEX,3)} ERG`);value('direct-dex',`${num(p.directDEX,3)} ERG`);
+ const mx=Math.max(1,...b.map(x=>x.lithos||0));$('block-bars').innerHTML=b.map(x=>`<div class="hist-item" title="${esc(x.date)}: ${num(x.lithos)} Lithos blocks"><div class="hist-bar ${x.lithos?'':'zero'}" style="height:${Math.max(2,100*(x.lithos||0)/mx)}%"></div></div>`).join('');
+ $('block-labels').innerHTML=b.map(x=>`<span>${esc((x.date||'').slice(5))}</span>`).join('');
+ $('daily-rows').innerHTML=b.map(x=>`<tr><td>${esc(x.date)}</td><td>${num(x.chain)}</td><td class="${x.lithos?'highlight':''}">${num(x.lithos)}</td><td>${num(x.genesis,3)}</td><td>${num(x.topup,3)}</td><td>${num(x.payout,3)}</td></tr>`).join('')||'<tr><td colspan="6">No historical buckets yet</td></tr>';
+ const alerts=s.alerts||[];$('alerts').innerHTML=(alerts.length?alerts:[{level:'good',text:'All local health checks passing'}]).map(x=>`<div class="feed-row"><i class="feed-dot ${x.level==='warning'?'':x.level==='good'?'good':'bad'}"></i><span>${esc(x.text)}</span></div>`).join('')+`<div class="feed-row"><i class="feed-dot good"></i><span>Read-only monitoring · ${num(m.connections)} Stratum connections · ${esc(s.backend?.api||'')}</span></div>`;
+ const rows=[['Chain height',num(m.height)],['Commitment',m.commitment],['Change eligible',num(m.changeHeight)],['Mining job',num(m.jobHeight)],['Mode',m.jobMode],['Connected miners',num(m.connections)],['Session hashrate',`${num(m.hashrateMH,2)} MH/s`],['Accepted shares',num(m.accepted)],['Rejected shares',num(m.rejected)],['Super shares/hour',num(m.sharesHour,3)],['NISP held',n.held?'YES':'NO'],['Super shares in window',`${num(n.count)} / ${num(n.required)}`],['NISP coverage',num(n.coverage)],['NISP availability',n.availability==null?'—':`${num(n.availability,2)}%`],['Observed heights',num(n.observations)],['Lapse events',num(n.lapses)],['Collateral active',`${num(c.active)} / ${num(c.capacity)}`],['Collateral queued',num(c.queued)],['Lithos blocks',num(p.blocks)],['Candidate top-up',`${num(p.topup,4)} ERG`],['Confirmed personal ERG',num(i.confirmedErg,6)],['Confirmed personal LIT',num(i.confirmedLit,6)],['Pending ERG',num(i.pendingErg,6)],['Typical ERG/30d',num(i.baselineErgMonth,3)],['LIT/ERG spot',market.available?num(market.ergPerLitSpot,9):'Unavailable'],['LIT/30d sale quote',market.quoteExecutable?`${num(market.quotedErgMonth,6)} ERG`:'Unavailable'],['LIT/30d at spot',market.available?`${num(market.spotErgMonth,6)} ERG`:'Unavailable'],['ERG/USD',market.ergUsd!=null?`$${num(market.ergUsd,4)}`:'Unavailable'],['LIT/30d USD',market.litUsdMonthQuoted!=null?`$${num(market.litUsdMonthQuoted,2)}`:'Unavailable'],['Combined typical USD/30d',market.combinedTypicalUsdMonth!=null?`$${num(market.combinedTypicalUsdMonth,2)}`:'Unavailable'],['Income model confidence',i.confidence]];
+ $('numeric-rows').innerHTML=rows.map(r=>`<tr><td>${esc(r[0])}</td><td>${esc(r[1])}</td></tr>`).join('');
+ value('version',`Lithos Dashboard v${s.version||'?'} · source ${num(s.backend?.sourceHeight)}`);
+ value('synced',`Chain ${num(m.height)} · ${num(m.connections)} workers`);
+}
+async function poll(){try{const response=await fetch('/api/snapshot',{cache:'no-store'});if(!response.ok)throw Error('HTTP '+response.status);const s=await response.json();if(s.status==='error'||s.status==='stale')throw Error(s.error||'Source unavailable');if(s.status==='ready'){update(s);failureCount=0;$('error').classList.add('hidden');$('side-dot').classList.remove('off');value('side-state',s.demo?'DEMO (not live)':'Live node connected');return;}value('synced','Waiting for first sample…');}catch(e){failureCount++;$('side-dot').classList.add('off');value('side-state','Connection interrupted');$('error').textContent=`Node data unavailable: ${String(e.message).slice(0,200)}. Last successful values may be stale.`;$('error').classList.remove('hidden');}}
+poll();setInterval(poll,3000);
+</script></body></html>
+""".encode('utf-8')
+
+def _lithos_make_web():
+    """Read-only live web frontend for arcadiancomp/lithos_dashboard (stdlib only).
+
+    Designed to run *beside* the existing lithos_dashboard program. All metrics
+    come from the local Lithos API and the core dashboard calculations; no external
+    fonts, scripts, CDN resources, wallets, or credentials are needed.
+    """
+    import argparse
+    import ipaddress
+    import json
+    import os
+    from collections import deque
+    from datetime import datetime, timedelta, timezone
+    from decimal import Decimal
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import signal
+    import sys
+    import threading
+    import time
+    from urllib.parse import urlsplit
+    lithos_pricing = _LITHOS_PRICING
+
+    VERSION = '0.2.3'
+
+
+
+
+
+    def load_core():
+        return sys.modules[__name__]
+
+    def json_ready(value):
+        if isinstance(value, Decimal):
+            return float(value)
+        if isinstance(value, dict):
+            return {str(k): json_ready(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple, deque)):
+            return [json_ready(v) for v in value]
+        return value
+
+
+    class Collector:
+        def __init__(self, core, url, days=7, interval=5, demo=False):
+            self.core = core
+            self.url = core.normalize_base_url(url) if core else url
+            self.days = max(1, min(int(days), 30))
+            self.interval = max(3, int(interval))
+            self.demo = demo
+            self.history = deque(maxlen=360)
+            self.lock = threading.Lock()
+            self.snapshot = {'status': 'starting', 'version': VERSION, 'samples': []}
+            self.stop = threading.Event()
+            self.cached = {}
+            self.stale_sources = set()
+            self.thread = None
+
+        def get(self, name, path, ttl, params=None, optional=False):
+            cache = self.cached.get(name)
+            if cache and time.monotonic() - cache[0] < ttl:
+                return cache[1]
+            try:
+                doc = (self.core.fetch_payment_ledger(self.url, timeout=10)
+                       if name == 'ledger' else
+                       self.core.api_get(self.url, path, params=params, timeout=5))
+                self.cached[name] = (time.monotonic(), doc)
+                return doc
+            except Exception:
+                if cache:
+                    self.stale_sources.add(name)
+                    return cache[1]
+                if optional:
+                    return {}
+                raise
+
+        def run(self):
+            self.thread = threading.Thread(target=self.loop, name='lithos-sampler', daemon=True)
+            self.thread.start()
+
+        def loop(self):
+            while not self.stop.is_set():
+                begun = time.monotonic()
+                try:
+                    result = self.collect_demo() if self.demo else self.collect()
+                    with self.lock:
+                        self.snapshot = result
+                except Exception as exc:
+                    with self.lock:
+                        previous = dict(self.snapshot)
+                        previous['status'] = 'stale' if previous.get('status') != 'starting' else 'error'
+                        previous['error'] = 'Telemetry unavailable (' + type(exc).__name__ + ')'
+                        self.snapshot = previous
+                self.stop.wait(max(0.1, self.interval - (time.monotonic() - begun)))
+
+        def read(self):
+            with self.lock:
+                return self.snapshot
+
+        def collect(self):
+            self.stale_sources = set()
+            m = self.core
+            commitment = self.get('commitment', '/mining/commitment', self.interval)
+            workers = self.get('workers', '/stats/mining/workers', self.interval)
+            stats = self.get('stats', '/stats', self.interval, optional=True)
+            totals_doc = self.get('totals', '/stats/mining/totals', self.interval)
+            market = self.get('market', '/collateral/market', 20, optional=True)
+            bucket_doc = self.get('buckets', '/stats/mining/buckets', 60, params=self.bucket_params(), optional=True)
+            ledger = self.get('ledger', '/stats/mining/payments', 60, optional=True)
+            totals = totals_doc.get('totals') or {}
+
+            # Shared core owns the precise NISP height accounting and payout model.
+            nisp_history = m.update_nisp_history(m.default_nisp_state_file(), workers, stats_doc=stats)
+            observed = m.integer(nisp_history.get('observedHeights'))
+            missed = m.integer(nisp_history.get('lapseHeights'))
+            avail = 100.0 * max(0, observed - missed) / observed if observed else None
+            nisp = workers.get('nisp') or {}
+            counted = m.integer(nisp.get('superSharesInWindow'))
+            need = max(1, m.integer(nisp.get('required'), 10))
+            in_force = commitment.get('inForce') or {}
+            height = m.integer(commitment.get('height'))
+            from_ms = m.integer(totals_doc.get('fromTimestamp'))
+            observed_ms = m.integer(totals_doc.get('observedAt'))
+            span_days = max(0, (observed_ms - from_ms) / 86400000) if from_ms and observed_ms else 0
+            income = m.calculate_monthly_income(totals, ledger, span_days)
+            econ = m.economics(totals)
+            pool_quote = self.get('dex_pool', '/dex/pool', 30, optional=True)
+            # A cached failed pool read must never be mislabeled as a fresh quote.
+            market = (lithos_pricing.price_income(m, self.url, income, height=height, pool=pool_quote)
+                      if 'dex_pool' not in self.stale_sources else
+                      {'available': False, 'reason': 'DEX pool response is stale'})
+            local = (stats.get('local') or {}).get('stratum') or {}
+            job = local.get('activeJob') or {}
+            hashrate = m.dec(workers.get('sessionHashesPerSecond')) / Decimal('1000000')
+            now = int(time.time() * 1000)
+            sample = {
+                'ts': now,
+                'height': height,
+                'hashrateMH': float(hashrate),
+                'sharesHour': float(m.dec(workers.get('superSharesPerHour'))),
+                'nispCount': counted,
+                'nispHeld': bool(nisp.get('held')),
+                'accepted': m.integer(workers.get('acceptedShares')),
+                'lithosBlocks': m.integer(totals.get('lithos.blocks')),
+            }
+            with self.lock:
+                if 'workers' not in self.stale_sources and (not self.history or sample['ts'] > self.history[-1]['ts']):
+                    self.history.append(sample)
+                samples = list(self.history)
+
+            height_states = nisp_history.get('heightStates') or {}
+            recent_heights = sorted(((m.integer(k), bool(v)) for k, v in height_states.items()), key=lambda x: x[0])[-120:]
+            alerts = []
+            if not bool(nisp.get('held')):
+                alerts.append({'level': 'warning', 'text': 'NISP is below the qualification threshold'})
+            elif m.integer(nisp.get('blocksRemaining')) <= 10:
+                alerts.append({'level': 'warning', 'text': 'NISP coverage is running low'})
+            source = m.integer(totals_doc.get('sourceHeight'))
+            target = m.integer(totals_doc.get('targetHeight'))
+            if source and target and target - source > 3:
+                alerts.append({'level': 'warning', 'text': f'Statistics collector is {target-source} blocks behind'})
+            if m.integer(workers.get('rejectedShares')):
+                alerts.append({'level': 'warning', 'text': 'Mining shares have been rejected'})
+            recent_blocks = stats.get('mining', {}).get('blocks', []) if isinstance(stats.get('mining'), dict) else []
+            recent_blocks = recent_blocks if isinstance(recent_blocks, list) else []
+            last_block = max((m.integer(x.get('height')) for x in recent_blocks if isinstance(x, dict)), default=0)
+            if last_block and height - last_block > 500:
+                alerts.append({'level': 'warning', 'text': f'No recognized Lithos genesis block in {height-last_block:,} Ergo blocks'})
+
+            buckets = []
+            for b in bucket_doc.get('buckets') or []:
+                t = b.get('totals') or {}
+                buckets.append({
+                    'date': m.ms_date(b.get('start')),
+                    'chain': m.num(t, 'chain.blocks'),
+                    'lithos': m.num(t, 'lithos.blocks'),
+                    'topup': float(m.erg(t, 'rollup.topUp.valueNanoErg')),
+                    'payout': float(m.erg(t, 'network.payout.rewardNanoErg')),
+                    'genesis': float(m.erg(t, 'holding.genesisNanoErg')),
+                })
+
+            critical_stale = sorted(self.stale_sources.intersection({'commitment', 'workers', 'totals'}))
+            if self.stale_sources:
+                alerts.append({'level': 'warning', 'text': 'Cached telemetry: ' + ', '.join(sorted(self.stale_sources))})
+            return json_ready({
+                'status': 'stale' if critical_stale else 'ready',
+                'error': ('Cached API response(s): ' + ', '.join(critical_stale)) if critical_stale else None,
+                'version': VERSION, 'observedAt': now,
+                'backend': {'api': 'Configured Lithos API', 'sourceHeight': source, 'targetHeight': target},
+                'mining': {
+                    'height': height, 'state': commitment.get('state', '?'),
+                    'commitment': in_force.get('diff') or commitment.get('configDiff', '—'),
+                    'configuredDifficulty': commitment.get('configDiff', '—'),
+                    'changeHeight': m.integer(commitment.get('replaceableFromHeight')),
+                    'connections': m.integer(local.get('connectedConnections')),
+                    'jobMode': job.get('mode') or 'unknown',
+                    'jobHeight': m.integer(job.get('height')),
+                    'accepted': sample['accepted'],
+                    'rejected': m.integer(workers.get('rejectedShares')),
+                    'superShares': m.integer(workers.get('superShares')),
+                    'sharesHour': sample['sharesHour'],
+                    'hashrateMH': sample['hashrateMH'],
+                },
+                'nisp': {
+                    'held': bool(nisp.get('held')),
+                    'count': counted, 'required': need,
+                    'coverage': nisp.get('blocksRemaining'),
+                    'throughHeight': nisp.get('validThroughHeight'),
+                    'availability': avail,
+                    'observations': observed,
+                    'lapses': m.integer(nisp_history.get('lapseEvents')),
+                    'lapseHeights': missed,
+                    'longestLapse': m.integer(nisp_history.get('longestLapseHeights')),
+                    'heightSeries': [[h, 1 if held else 0] for h, held in recent_heights],
+                },
+                'pool': {
+                    'blocks': econ['lithos_blocks'],
+                    'initial': float(econ['genesis']),
+                    'topup': float(econ['topup']),
+                    'boost': float(econ['boost']),
+                    'poolDEX': float(econ['pool_dex']),
+                    'priority': float(econ['priority']),
+                    'networkPayout': float(econ['payout_reward']),
+                    'localPayout': float(econ['local_payout']),
+                    'directDEX': float(econ['local_dex_net']),
+                    'lastRecognizedBlock': last_block,
+                },
+                'collateral': {
+                    'active': market.get('activeSetSize'),
+                    'capacity': market.get('activeSetMax'),
+                    'queued': market.get('queueLength'),
+                    'syncHeight': market.get('syncHeight'),
+                },
+                'income': income,
+                'market': market,
+                'buckets': buckets,
+                'samples': samples,
+                'alerts': alerts,
+            })
+
+        def bucket_params(self):
+            now = datetime.now(timezone.utc)
+            start = datetime(now.year, now.month, now.day, tzinfo=timezone.utc) - timedelta(days=self.days - 1)
+            end = datetime(now.year, now.month, now.day, tzinfo=timezone.utc) + timedelta(days=1)
+            return {'from': int(start.timestamp() * 1000), 'until': int(end.timestamp() * 1000), 'interval': 'day'}
+
+        def collect_demo(self):
+            """Clearly marked offline visual preview, never passed off as live data."""
+            t = int(time.time() * 1000)
+            i = len(self.history)
+            sample = {
+                'ts': t, 'height': 1500000 + i, 'hashrateMH': 168 + 5 * __import__('math').sin(i / 6),
+                'sharesHour': 6.3 + 0.7 * __import__('math').sin(i / 9),
+                'nispCount': max(6, 11 + int(3 * __import__('math').sin(i / 8))),
+                'nispHeld': True, 'accepted': 18 + i // 5, 'lithosBlocks': 5,
+            }
+            with self.lock:
+                self.history.append(sample)
+                samples = list(self.history)
+            return {
+                'status': 'ready', 'demo': True, 'version': VERSION, 'observedAt': t,
+                'backend': {'api': 'DEMO — NO LIVE API', 'sourceHeight': 1500000, 'targetHeight': 1500000},
+                'mining': {'height': sample['height'], 'state': 'active', 'commitment': '9.0M', 'configuredDifficulty': '10.6M',
+                           'changeHeight': 1500100, 'connections': 4, 'jobMode': 'augmented', 'jobHeight': sample['height']+1,
+                           'accepted': sample['accepted'], 'rejected': 0, 'superShares': sample['accepted'],
+                           'sharesHour': sample['sharesHour'], 'hashrateMH': sample['hashrateMH']},
+                'nisp': {'held': True, 'count': sample['nispCount'], 'required': 10, 'coverage': 12, 'throughHeight': sample['height']+12,
+                         'availability': 79.8, 'observations': 1381, 'lapses': 28, 'lapseHeights': 279, 'longestLapse': 44,
+                         'heightSeries': [[n, int((n % 29) > 6)] for n in range(1499880,1500000)]},
+                'collateral': {'active': 100, 'capacity': 100, 'queued': 61, 'syncHeight': sample['height']},
+                'pool': {'blocks': 5, 'initial': 12.5, 'topup': 3.2, 'boost': 47.7,
+                         'poolDEX': 0.039, 'priority': 1.7, 'networkPayout': 15.0,
+                         'localPayout': 0.25, 'directDEX': 0.01, 'lastRecognizedBlock': 1499900},
+                'market': {'available': False, 'reason': 'Demo mode: no verified live market quotes'},
+                'income': {'baselineErgMonth': 0.6, 'allClaimsErgMonth':1.4,'litMonth':90,
+                           'confirmedErg': 0.25,'confirmedLit':25,'pendingErg':0,'confirmedCount':8,
+                           'confidence':'LOW','claimsPerMonth':46.6,'paidSample':8,'valuedClaims':0},
+                'buckets': [
+                    {'date': f'2026-10-{d:02d}', 'chain': h, 'lithos': n, 'topup': top,
+                     'payout': pay, 'genesis': gen}
+                    for d,h,n,top,pay,gen in [
+                        (5,105,0,0,0,0),(6,744,3,10.955,0,8.852),(7,677,14,9.421,17.89,41.31),
+                        (8,739,9,20.179,52.649,26.557),(9,717,8,7.291,46.736,23.606),
+                        (10,684,0,0,24.008,0)]],
+                'samples': samples, 'alerts': [{'level':'warning','text':'Demo: no recent genesis activity'}]
+            }
+
+
+    class Handler(BaseHTTPRequestHandler):
+        collector = None
+
+        def do_GET(self):
+            target = urlsplit(self.path).path
+            if target == '/api/snapshot':
+                return self.respond(json.dumps(self.collector.read(), separators=(',', ':'), ensure_ascii=True).encode(),
+                                    'application/json; charset=utf-8')
+            if target in ('/', '/index.html'):
+                return self.respond(LITHOS_WEB_HTML_BYTES, 'text/html; charset=utf-8')
+            self.send_error(404, 'Not Found')
+
+        def respond(self, payload, mimetype):
+            self.send_response(200)
+            self.send_header('Content-Type', mimetype)
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('X-Frame-Options', 'DENY')
+            self.send_header('Content-Security-Policy', "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'")
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            try:
+                self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def log_message(self, format, *args):
+            if self.path != '/api/snapshot':
+                super().log_message(format, *args)
+
+
+    def main(argv=None):
+        ap = argparse.ArgumentParser(description='Lithos visual dashboard — read-only browser UI')
+        ap.add_argument('--url', default='http://127.0.0.1:9000', help='Lithos API URL')
+        ap.add_argument('--listen', default='127.0.0.1', help='Bind address (localhost by default)')
+        ap.add_argument('--port', type=int, default=8787)
+        ap.add_argument('--interval', type=int, default=5, help='API sample interval in seconds (min 3)')
+        ap.add_argument('--days', type=int, default=7, help='Historical UTC daily buckets')
+        ap.add_argument('--demo', action='store_true', help='Offline presentation preview; never use actual mining data')
+        args = ap.parse_args(argv)
+        if not 1 <= args.port <= 65535:
+            ap.error('port must be in 1..65535')
+        if args.listen != 'localhost':
+            try:
+                ipaddress.ip_address(args.listen)
+            except ValueError:
+                ap.error('--listen must be a valid IP address or localhost')
+        core = None if args.demo else load_core()
+        collector = Collector(core, args.url, args.days, args.interval, args.demo)
+        Handler.collector = collector
+        server = ThreadingHTTPServer((args.listen, args.port), Handler)
+        collector.run()
+        print(f'Lithos Dashboard v{VERSION} — http://{args.listen}:{args.port}/')
+        if args.demo:
+            print('DEMO MODE — generated sample data, not connected to a miner')
+        exposure = ('loopback' if args.listen in ('127.0.0.1', '::1', 'localhost')
+                    else 'all interfaces' if args.listen in ('0.0.0.0', '::')
+                    else 'LAN interface')
+        print(f'Bind: {args.listen} ({exposure}) | Browser API: read-only | Ctrl-C to stop')
+        if exposure != 'loopback':
+            print('SECURITY: No web authentication; limit TCP access to trusted LAN hosts.')
+        try:
+            server.serve_forever(poll_interval=0.3)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            collector.stop.set()
+            server.server_close()
+
+
+    from types import SimpleNamespace
+    return SimpleNamespace(main=main, Collector=Collector)
+
+_LITHOS_WEB = _lithos_make_web()
+
+if __name__ == "__main__":
+    main()

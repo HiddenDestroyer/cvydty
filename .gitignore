@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+*.log
+.env
+.DS_Store
+*.before_*
+lithos_dashboard_next*
+make_single_file.py
